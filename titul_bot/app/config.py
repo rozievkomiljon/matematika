@@ -1,0 +1,47 @@
+"""Application configuration powered by Pydantic Settings.
+
+Values are read from environment variables and an optional ``.env`` file.
+Copy ``.env.example`` to ``.env`` and fill in the real secrets before running.
+"""
+
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    # Telegram Bot
+    TELEGRAM_BOT_TOKEN: str = ""
+    BOT_USERNAME: str = ""
+
+    # Database (async SQLAlchemy + aiosqlite for dev/tests)
+    DATABASE_URL: str = "sqlite+aiosqlite:///./titul.db"
+
+    # Webhook (used when running in webhook mode instead of long polling)
+    WEBHOOK_URL: str | None = None
+    WEBHOOK_SECRET: str = ""
+
+    # Environment
+    APP_ENV: str = "dev"
+
+    # OCR / Vision (used for student name + open-answer handwriting crops)
+    OCR_MODE: str = "mock"                      # "mock" for offline/dev, "real" for API
+    OCR_API_BASE_URL: str = "http://localhost:8000/v1"
+    OCR_API_KEY: str = ""
+    OCR_MODEL: str = "gpt-4o-mini"
+
+    # Optional Fallback Vision endpoint (retried once on 429/5xx/timeout/bad JSON)
+    OCR_FALLBACK_BASE_URL: str = ""
+    OCR_FALLBACK_API_KEY: str = ""
+    OCR_FALLBACK_MODEL: str = ""
+
+    # WebApp / Dev
+    DEV_MODE: bool = True                       # bypass Telegram initData validation in dev
+    WEBAPP_URL: str = ""                        # public HTTPS URL for Mini App (e.g. https://titul.example.com)
+
+
+settings = Settings()

@@ -1,0 +1,51 @@
+# Phase 5 — Docker Compose for Titul Varaq production deployment
+# Runs: api (FastAPI) + bot (Aiogram) sharing ./data, ./uploads, and ./exports volumes
+
+services:
+  api:
+    build: .
+    container_name: titul_api
+    restart: unless-stopped
+    environment:
+      - TELEGRAM_BOT_TOKEN=${TELEGRAM_BOT_TOKEN}
+      - DATABASE_URL=sqlite+aiosqlite:////app/data/titul.db
+      - DEV_MODE=${DEV_MODE:-false}
+      - OCR_MODE=${OCR_MODE:-mock}
+      - WEBAPP_URL=${WEBAPP_URL}
+      - OCR_API_BASE_URL=${OCR_API_BASE_URL:-http://localhost:8000/v1}
+      - OCR_API_KEY=${OCR_API_KEY:-}
+      - OCR_MODEL=${OCR_MODEL:-gpt-4o-mini}
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./data:/app/data
+      - ./uploads:/app/uploads
+      - ./exports:/app/exports
+    command: python -m uvicorn app.api.main:app --host 0.0.0.0 --port 8000
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  bot:
+    build: .
+    container_name: titul_bot
+    restart: unless-stopped
+    depends_on:
+      api:
+        condition: service_healthy
+    environment:
+      - TELEGRAM_BOT_TOKEN=${TELEGRAM_BOT_TOKEN}
+      - DATABASE_URL=sqlite+aiosqlite:////app/data/titul.db
+      - DEV_MODE=${DEV_MODE:-false}
+      - OCR_MODE=${OCR_MODE:-mock}
+      - WEBAPP_URL=${WEBAPP_URL}
+      - OCR_API_BASE_URL=${OCR_API_BASE_URL:-http://localhost:8000/v1}
+      - OCR_API_KEY=${OCR_API_KEY:-}
+      - OCR_MODEL=${OCR_MODEL:-gpt-4o-mini}
+    volumes:
+      - ./data:/app/data
+      - ./uploads:/app/uploads
+      - ./exports:/app/exports
+    command: python -m app.bot.main

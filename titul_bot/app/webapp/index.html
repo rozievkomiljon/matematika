@@ -1,0 +1,431 @@
+<!DOCTYPE html>
+<html lang="uz">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>Titul Varaq — Jonli Skaner</title>
+  <script src="https://telegram.org/js/telegram-web-app.js"></script>
+  <style>
+    * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+    html, body {
+      margin: 0; padding: 0; width: 100%; height: 100%;
+      background: #0b0c10; color: #fff;
+      font-family: system-ui, -apple-system, sans-serif;
+      overflow: hidden;
+    }
+    body { display: flex; flex-direction: column; }
+
+    /* Camera view */
+    #camera-wrap {
+      position: relative; flex: 1; background: #000;
+      display: flex; align-items: center; justify-content: center;
+      overflow: hidden;
+    }
+    video { width: 100%; height: 100%; object-fit: cover; }
+    canvas { display: none; }
+
+    /* A4 alignment overlay */
+    #a4-guide {
+      position: absolute; inset: 0;
+      display: flex; align-items: center; justify-content: center;
+      pointer-events: none;
+    }
+    .a4-frame {
+      border: 2px solid rgba(0, 255, 128, 0.75);
+      border-radius: 6px;
+      aspect-ratio: 210 / 297;
+      width: min(82%, calc(76vh * 210 / 297));
+      max-height: 86%;
+      box-shadow: 0 0 0 9999px rgba(0, 0, 0, 0.35), 0 0 20px rgba(0, 255, 128, 0.3);
+      position: relative;
+    }
+    .corner { position: absolute; width: 28px; height: 28px; border: 4px solid #00ff80; }
+    .corner.tl { top: -3px; left: -3px; border-right: none; border-bottom: none; border-radius: 6px 0 0 0; }
+    .corner.tr { top: -3px; right: -3px; border-left: none; border-bottom: none; border-radius: 0 6px 0 0; }
+    .corner.bl { bottom: -3px; left: -3px; border-right: none; border-top: none; border-radius: 0 0 0 6px; }
+    .corner.br { bottom: -3px; right: -3px; border-left: none; border-top: none; border-radius: 0 0 6px 0; }
+    .a4-label {
+      position: absolute; top: 10px; left: 50%; transform: translateX(-50%);
+      white-space: nowrap; font-size: 12px; font-weight: 700; color: #00ff80;
+      background: rgba(0, 0, 0, 0.65); padding: 4px 10px;
+      border-radius: 12px; border: 1px solid #00ff80;
+    }
+
+    /* Controls */
+    #controls {
+      padding: 14px; display: flex; gap: 10px; justify-content: center;
+      background: #0b0c10;
+    }
+    .btn-capture {
+      flex: 1; height: 58px; border: none; border-radius: 30px;
+      background: #ff4757; color: #fff; font-size: 18px; font-weight: 800;
+      cursor: pointer; box-shadow: 0 0 18px rgba(255, 71, 87, 0.45);
+    }
+    .btn-capture:active { transform: scale(0.97); background: #ff6b81; }
+    .btn-capture:disabled { opacity: 0.5; cursor: not-allowed; }
+
+    /* Result card (shown after scan) */
+    #result-wrap {
+      display: none; flex: 1; padding: 16px; overflow-y: auto; background: #0b0c10;
+    }
+    .result-card {
+      background: #1a1b26; border: 1px solid #2d3436;
+      border-radius: 16px; padding: 18px;
+    }
+    .result-header { display: flex; align-items: center; gap: 10px; margin-bottom: 12px; }
+    .result-badge {
+      background: #00ff80; color: #0b0c10; font-weight: 900;
+      font-size: 12px; padding: 4px 10px; border-radius: 20px;
+    }
+    .result-title { font-size: 18px; font-weight: 800; }
+    .result-score { font-size: 32px; font-weight: 900; letter-spacing: -0.5px; }
+    .result-score span { font-size: 16px; font-weight: 600; opacity: 0.8; }
+    .result-meta {
+      font-size: 14px; color: #b2bec3; margin-top: 8px;
+      display: flex; flex-direction: column; gap: 4px;
+    }
+    .filename-box {
+      font-size: 12px; font-family: monospace; background: #0b0c10;
+      border: 1px dashed #2d3436; border-radius: 8px; padding: 8px 10px;
+      word-break: break-all; color: #00ff80; margin-top: 10px;
+    }
+
+    .btn-row { display: flex; gap: 8px; margin-top: 14px; }
+    .btn {
+      flex: 1; height: 48px; border: none; border-radius: 12px;
+      font-size: 14px; font-weight: 700; cursor: pointer;
+      display: flex; align-items: center; justify-content: center; gap: 6px;
+    }
+    .btn-edit { background: #2d3436; color: #fff; border: 1px solid #4b5563; }
+    .btn-edit:active { background: #3d424a; }
+    .btn-next { background: #00ff80; color: #0b0c10; }
+    .btn-next:active { background: #33ff99; }
+
+    .anomalies {
+      margin-top: 12px; padding: 10px 12px;
+      background: rgba(255, 71, 87, 0.1);
+      border: 1px dashed #ff4757; border-radius: 10px;
+    }
+    .anomalies-title {
+      font-size: 12px; font-weight: 800; color: #ff4757;
+      margin-bottom: 4px; text-transform: uppercase; letter-spacing: 0.5px;
+    }
+    .anomalies-list { font-size: 13px; color: #ff7675; line-height: 1.5; }
+
+    /* Edit overlay */
+    #edit-wrap {
+      display: none; position: fixed; inset: 0;
+      background: rgba(0, 0, 0, 0.85); z-index: 50;
+      flex-direction: column; justify-content: center; padding: 20px;
+    }
+    .edit-card {
+      background: #1a1b26; border: 1px solid #2d3436;
+      border-radius: 16px; padding: 20px;
+    }
+    .edit-field { margin-bottom: 14px; }
+    .edit-field label { display: block; font-size: 13px; color: #b2bec3; margin-bottom: 6px; }
+    .edit-field input {
+      width: 100%; height: 44px; border: 1px solid #2d3436; border-radius: 10px;
+      background: #0b0c10; color: #fff; font-size: 16px; padding: 0 12px;
+    }
+    .edit-actions { display: flex; gap: 10px; margin-top: 18px; }
+    .btn-save {
+      background: #00ff80; color: #0b0c10; border: none;
+      border-radius: 12px; height: 46px; font-weight: 800; cursor: pointer; flex: 1;
+    }
+    .btn-cancel {
+      background: #2d3436; color: #fff; border: none;
+      border-radius: 12px; height: 46px; font-weight: 700; cursor: pointer; flex: 1;
+    }
+
+    .toast {
+      position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%);
+      background: #00ff80; color: #0b0c10; padding: 10px 20px;
+      border-radius: 30px; font-weight: 800; font-size: 14px;
+      display: none; z-index: 60;
+    }
+
+    .spinner {
+      position: fixed; top: 50%; left: 50%; transform: translate(-50%, -50%);
+      width: 38px; height: 38px;
+      border: 4px solid rgba(0, 255, 128, 0.3); border-top-color: #00ff80;
+      border-radius: 50%; animation: spin 0.8s linear infinite;
+      display: none; z-index: 70;
+    }
+    @keyframes spin { to { transform: translate(-50%, -50%) rotate(360deg); } }
+  </style>
+</head>
+<body>
+
+  <!-- Camera view -->
+  <div id="camera-wrap">
+    <video id="video" playsinline autoplay muted></video>
+    <canvas id="canvas" width="1240" height="1754"></canvas>
+    <div id="a4-guide">
+      <div class="a4-frame">
+        <div class="corner tl"></div>
+        <div class="corner tr"></div>
+        <div class="corner bl"></div>
+        <div class="corner br"></div>
+        <div class="a4-label">A4 VARAQNI RAMKAGA TO'G'RILANG</div>
+      </div>
+    </div>
+  </div>
+
+  <div id="controls">
+    <button id="btnCapture" class="btn-capture">📷 SKANERLASH</button>
+  </div>
+
+  <div class="spinner" id="spinner"></div>
+
+  <!-- Result card -->
+  <div id="result-wrap">
+    <div class="result-card">
+      <div class="result-header">
+        <div class="result-badge">✅ SAQLANDI</div>
+        <div class="result-title">Natija</div>
+      </div>
+      <div class="result-score" id="resultScore">0<span> / 0 (0%)</span></div>
+      <div class="result-meta">
+        <span id="resultName">Ism: —</span>
+        <span id="resultWrong">Xato: —</span>
+      </div>
+      <div class="filename-box" id="resultFilename">—</div>
+      <div class="anomalies" id="anomaliesBox" style="display:none;">
+        <div class="anomalies-title">⚠️ Shubhali holatlar</div>
+        <div class="anomalies-list" id="anomaliesList"></div>
+      </div>
+      <div class="btn-row">
+        <button id="btnEdit" class="btn btn-edit">✏️ Ism/Ball</button>
+        <button id="btnNext" class="btn btn-next">➡️ Keyingi varaq</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Edit overlay -->
+  <div id="edit-wrap">
+    <div class="edit-card">
+      <div style="font-size:18px;font-weight:800;margin-bottom:14px;">Natijani tahrirlash</div>
+      <div class="edit-field">
+        <label for="editName">Ism-familiya</label>
+        <input id="editName" type="text" />
+      </div>
+      <div class="edit-field">
+        <label for="editScore">Ball</label>
+        <input id="editScore" type="text" inputmode="decimal" />
+      </div>
+      <div class="edit-actions">
+        <button id="btnEditCancel" class="btn-cancel">Bekor qilish</button>
+        <button id="btnEditSave" class="btn-save">Saqlash</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="toast" id="toast"></div>
+
+<script>
+(() => {
+  const tg = (window.Telegram && window.Telegram.WebApp) || window.TelegramWebApp || {
+    ready() {}, expand() {}, initData: ''
+  };
+  tg.ready();
+  tg.expand();
+
+  const cameraWrap = document.getElementById('camera-wrap');
+  const controls = document.getElementById('controls');
+  const video = document.getElementById('video');
+  const canvas = document.getElementById('canvas');
+  const btnCapture = document.getElementById('btnCapture');
+  const spinner = document.getElementById('spinner');
+  const resultWrap = document.getElementById('result-wrap');
+  const resultScore = document.getElementById('resultScore');
+  const resultName = document.getElementById('resultName');
+  const resultWrong = document.getElementById('resultWrong');
+  const resultFilename = document.getElementById('resultFilename');
+  const anomaliesBox = document.getElementById('anomaliesBox');
+  const anomaliesList = document.getElementById('anomaliesList');
+  const btnEdit = document.getElementById('btnEdit');
+  const btnNext = document.getElementById('btnNext');
+
+  const editWrap = document.getElementById('edit-wrap');
+  const editName = document.getElementById('editName');
+  const editScore = document.getElementById('editScore');
+  const btnEditSave = document.getElementById('btnEditSave');
+  const btnEditCancel = document.getElementById('btnEditCancel');
+  const toast = document.getElementById('toast');
+
+  const BASE_URL = window.location.origin;
+
+  let currentSubmissionId = null;
+  let currentStudentName = '';
+  let currentScore = 0;
+  let stream = null;
+
+  function fmtNum(val) {
+    const num = Number(val);
+    if (!Number.isFinite(num)) return '0';
+    return Number.isInteger(num) ? String(num) : num.toFixed(2).replace(/\.?0+$/, '');
+  }
+
+  function showToast(msg) {
+    toast.textContent = msg;
+    toast.style.display = 'block';
+    setTimeout(() => { toast.style.display = 'none'; }, 2200);
+  }
+
+  function renderResult(data) {
+    currentStudentName = data.student_name || '';
+    currentScore = Number(data.score || 0);
+    resultScore.innerHTML = `${fmtNum(data.score)}<span> / ${fmtNum(data.total)} (${data.percentage}%)</span>`;
+    resultName.textContent = `Ism: ${currentStudentName}`;
+    if (Array.isArray(data.wrong_questions)) {
+      resultWrong.textContent = `Xato: ${data.wrong_questions.join(', ') || '—'}`;
+    }
+    resultFilename.textContent = data.renamed_filename || '—';
+  }
+
+  async function startCamera() {
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: 'environment', width: { ideal: 1280 }, height: { ideal: 1920 } },
+        audio: false,
+      });
+      video.srcObject = stream;
+      await video.play();
+    } catch (err) {
+      console.error(err);
+      showToast('Kameraga kirishda xatolik');
+    }
+  }
+
+  function captureCompressedCanvas() {
+    const srcW = video.videoWidth || 1240;
+    const srcH = video.videoHeight || 1754;
+    const maxEdge = 1600;
+    const scale = Math.min(1, maxEdge / Math.max(srcW, srcH));
+    const dstW = Math.round(srcW * scale);
+    const dstH = Math.round(srcH * scale);
+
+    const offscreen = document.createElement('canvas');
+    offscreen.width = dstW;
+    offscreen.height = dstH;
+    const ctx = offscreen.getContext('2d');
+    ctx.drawImage(video, 0, 0, dstW, dstH);
+    return offscreen;
+  }
+
+  async function uploadScan() {
+    btnCapture.disabled = true;
+    spinner.style.display = 'block';
+    try {
+      const compressedCanvas = captureCompressedCanvas();
+      const blob = await new Promise(res => compressedCanvas.toBlob(res, 'image/jpeg', 0.82));
+      const form = new FormData();
+      form.append('file', blob, 'sheet.jpg');
+
+      const urlParams = new URLSearchParams(window.location.search);
+      const examId = urlParams.get('exam_id') || '1';
+      form.append('exam_id', examId);
+      form.append('telegram_init_data', tg.initData || '');
+
+      const resp = await fetch(`${BASE_URL}/api/scan`, { method: 'POST', body: form });
+      if (!resp.ok) {
+        const err = await resp.json().catch(() => ({ detail: resp.statusText }));
+        throw new Error(err.detail || 'Skanerlashda xatolik');
+      }
+      const data = await resp.json();
+
+      currentSubmissionId = data.submission_id;
+      renderResult(data);
+
+      if (data.anomalies && data.anomalies.length) {
+        anomaliesBox.style.display = 'block';
+        anomaliesList.innerHTML = data.anomalies.map(a => {
+          let label = `${a.question || '?'}-savol: ${a.type || ''}`;
+          if (a.type === 'double_mark') label = `${a.question}-savol: 2 ta belgilangan`;
+          if (a.type === 'blank') label = `${a.question}-savol: bo'sh`;
+          if (a.type === 'low_confidence') label = `${a.question}: tekshirish kerak`;
+          return `<div>${label}</div>`;
+        }).join('');
+      } else {
+        anomaliesBox.style.display = 'none';
+      }
+
+      cameraWrap.style.display = 'none';
+      controls.style.display = 'none';
+      resultWrap.style.display = 'block';
+      showToast('Varaq saqlandi');
+    } catch (err) {
+      console.error(err);
+      showToast(err.message || 'Xatolik yuz berdi');
+    } finally {
+      btnCapture.disabled = false;
+      spinner.style.display = 'none';
+    }
+  }
+
+  async function savePatch() {
+    if (!currentSubmissionId) return;
+    const name = editName.value.trim();
+    const scoreRaw = editScore.value.trim();
+    const body = {};
+    if (name) body.student_name = name;
+    if (scoreRaw !== '') {
+      const parsed = parseFloat(scoreRaw);
+      if (Number.isNaN(parsed)) {
+        showToast("Ball raqam bo'lishi kerak");
+        return;
+      }
+      body.score = parsed;
+    }
+    if (Object.keys(body).length === 0) {
+      editWrap.style.display = 'none';
+      return;
+    }
+
+    spinner.style.display = 'block';
+    try {
+      const resp = await fetch(`${BASE_URL}/api/submissions/${currentSubmissionId}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      if (!resp.ok) throw new Error('Tahrirlashda xatolik');
+      const data = await resp.json();
+      renderResult(data);
+      editWrap.style.display = 'none';
+      showToast('Yangilandi');
+    } catch (err) {
+      showToast(err.message || 'Xatolik');
+    } finally {
+      spinner.style.display = 'none';
+    }
+  }
+
+  btnCapture.addEventListener('click', uploadScan);
+
+  btnNext.addEventListener('click', () => {
+    resultWrap.style.display = 'none';
+    cameraWrap.style.display = 'flex';
+    controls.style.display = 'flex';
+    currentSubmissionId = null;
+    btnCapture.disabled = false;
+  });
+
+  btnEdit.addEventListener('click', () => {
+    editName.value = currentStudentName;
+    editScore.value = fmtNum(currentScore);
+    editWrap.style.display = 'flex';
+  });
+
+  btnEditCancel.addEventListener('click', () => { editWrap.style.display = 'none'; });
+  btnEditSave.addEventListener('click', savePatch);
+
+  startCamera();
+  window.addEventListener('pagehide', () => {
+    if (stream) stream.getTracks().forEach(t => t.stop());
+  });
+})();
+</script>
+</body>
+</html>
