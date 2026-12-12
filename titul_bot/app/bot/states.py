@@ -38,6 +38,7 @@ class ScanSubmission(StatesGroup):
 
     waiting_for_new_name = State()     # New student name
     waiting_for_new_score = State()    # New score (float)
+    waiting_for_new_answer = State()   # New answer for one specific question
 
 
 class ExportResults(StatesGroup):

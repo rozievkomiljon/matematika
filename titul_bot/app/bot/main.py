@@ -12,6 +12,7 @@ import logging
 
 from aiogram import Bot, Dispatcher
 from aiogram.client.default import DefaultBotProperties
+from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.enums import ParseMode
 from aiogram.fsm.storage.memory import MemoryStorage
 
@@ -48,10 +49,13 @@ async def main() -> None:
 
     # Initialize database tables and clean up expired uploads/exports
     await init_db()
-    await asyncio.to_thread(cleanup_old_files)
+    await asyncio.to_thread(
+        cleanup_old_files, ("uploads", "exports"), settings.CLEANUP_MAX_AGE_DAYS
+    )
 
     bot = Bot(
         token=settings.TELEGRAM_BOT_TOKEN,
+        session=AiohttpSession(timeout=120),
         default=DefaultBotProperties(parse_mode=ParseMode.HTML),
     )
     dp = build_dispatcher()

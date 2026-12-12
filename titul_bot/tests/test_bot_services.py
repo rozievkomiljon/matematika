@@ -821,3 +821,193 @@ def test_cleanup_old_files(tmp_path):
     assert removed == 1
     assert not old_file.exists()
     assert fresh_file.exists()
+
+
+# ---------------------------------------------------------------------------
+# Phase 3: Item analysis, class statistics, analytics card, Excel/ZIP upgrades
+# ---------------------------------------------------------------------------
+
+
+def _phase3_fixture():
+    """Four in-memory submissions plus the canonical answer key."""
+    from types import SimpleNamespace
+
+    answer_key = {
+        "closed": {"1": "A", "2": "B", "3": "C"},
+        "open": {"4": "1/2"},
+    }
+    specs = [
+        ("Sardor Top", 4.0, 100.0, {"1": "A", "2": "B", "3": "C"}, {"4": "1/2"}),
+        ("Malika Mid", 3.0, 75.0, {"1": "A", "2": "C", "3": "C"}, {"4": "0,5"}),
+        ("Jasur Low", 1.0, 25.0, {"1": "A", "2": "D", "3": "A"}, {"4": ""}),
+        ("Nodira Zero", 0.0, 0.0, {"1": "B", "2": "C", "3": "A"}, {"4": "3/4"}),
+    ]
+    submissions = []
+    for idx, (name, score, pct, closed, open_) in enumerate(specs, start=1):
+        submissions.append(
+            SimpleNamespace(
+                id=idx,
+                student_name=name,
+                score=score,
+                total=4.0,
+                percentage=pct,
+                answers_json={"closed": closed, "open": open_, "wrong": []},
+                anomalies_json={},
+                annotated_image_path=None,
+                renamed_filename=None,
+            )
+        )
+    exam = SimpleNamespace(
+        id=77,
+        title="Tahlil imtihoni",
+        group_name="10-A",
+        answer_key_json=answer_key,
+        total_questions=4,
+    )
+    return exam, submissions, answer_key
+
+
+def test_item_analysis_and_class_statistics():
+    from app.services.rasch_service import (
+        compute_class_statistics,
+        compute_item_analysis,
+        list_exam_questions,
+    )
+
+    exam, submissions, answer_key = _phase3_fixture()
+
+    questions = list_exam_questions(answer_key)
+    assert questions == [
+        ("1", "A", True),
+        ("2", "B", True),
+        ("3", "C", True),
+        ("4", "1/2", False),
+    ]
+
+    analysis = compute_item_analysis(submissions, answer_key)
+    pq = analysis["per_question"]
+    assert pq["1"]["correct_count"] == 3
+    assert pq["1"]["accuracy"] == 75.0
+    assert pq["1"]["most_common_wrong"] == "B"
+    assert pq["2"]["accuracy"] == 25.0
+    assert pq["2"]["error_rate"] == 75.0
+    assert pq["2"]["most_common_wrong"] == "C"
+    assert pq["2"]["most_common_wrong_count"] == 2
+    assert pq["3"]["most_common_wrong"] == "A"
+    assert pq["4"]["type"] == "open"
+    assert pq["4"]["most_common_wrong"] == "3/4"
+
+    hardest = analysis["hardest_questions"]
+    assert [item["question"] for item in hardest] == ["2", "3", "4"]
+    assert [item["accuracy"] for item in hardest] == [25.0, 50.0, 50.0]
+
+    stats = compute_class_statistics(submissions)
+    assert stats["count"] == 4
+    assert stats["mean_score"] == 2.0
+    assert stats["median_score"] == 2.0
+    assert stats["max_score"] == 4.0
+    assert stats["min_score"] == 0.0
+    assert stats["mean_pct"] == 50.0
+    assert stats["median_pct"] == 50.0
+    assert [item["count"] for item in stats["distribution"]] == [1, 1, 0, 1, 1]
+
+
+def test_format_exam_analytics_card():
+    from app.services.export_service import format_exam_analytics
+
+    exam, submissions, _ = _phase3_fixture()
+    text = format_exam_analytics(exam, submissions)
+
+    assert "Tahlil: Tahlil imtihoni" in text
+    assert "Qatnashchilar: <b>4</b> ta" in text
+    assert "O'rtacha: <b>2</b> ball (50%)" in text
+    assert "Mediana: <b>2</b> ball" in text
+    assert "Ball taqsimoti:" in text
+    assert "0–20%: 1 ta" in text
+    assert "81–100%: 1 ta" in text
+    assert "Eng qiyin savollar:" in text
+    assert "2-savol — 25% to'g'ri (xato 75%)" in text
+    assert "eng ko'p xato: <code>C</code> (2 ta)" in text
+
+
+def test_excel_phase3_ranked_sheet_features(tmp_path):
+    from app.services.export_service import GREEN_FILL, RED_FILL, export_exam_excel
+    from app.services.rasch_service import list_exam_questions
+
+    exam, submissions, answer_key = _phase3_fixture()
+    out = tmp_path / "phase3.xlsx"
+    export_exam_excel(exam, submissions, str(out))
+
+    wb = openpyxl.load_workbook(str(out))
+    assert wb.sheetnames == ["Natijalar", "Savollar tahlili"]
+    ws = wb["Natijalar"]
+
+    questions = list_exam_questions(answer_key)
+    first_q_col = ws.max_column - len(questions) + 1
+    assert ws.cell(row=1, column=first_q_col).value == "1-savol"
+
+    # Sorted by raw score: Sardor, Malika, Jasur, Nodira.
+    assert ws.cell(row=2, column=2).value == "Sardor Top"
+    assert ws.cell(row=5, column=2).value == "Nodira Zero"
+
+    # 1/0 correctness cells with green/red fills.
+    assert ws.cell(row=2, column=first_q_col).value == 1
+    assert ws.cell(row=2, column=first_q_col).fill.fgColor.rgb == GREEN_FILL.fgColor.rgb
+    assert ws.cell(row=5, column=first_q_col).value == 0
+    assert ws.cell(row=5, column=first_q_col).fill.fgColor.rgb == RED_FILL.fgColor.rgb
+
+    # Summary formulas below the ranked table.
+    summary_row = 5 + 2
+    assert ws.cell(row=summary_row, column=2).value == "O'rtacha"
+    assert ws.cell(row=summary_row, column=3).value == "=AVERAGE(C2:C5)"
+    assert ws.cell(row=summary_row + 1, column=3).value == "=MAX(C2:C5)"
+    assert ws.cell(row=summary_row + 2, column=3).value == "=MIN(C2:C5)"
+    assert ws.freeze_panes == "C2"
+
+    ws2 = wb["Savollar tahlili"]
+    assert ws2.cell(row=1, column=5).value == "Xatolik darajasi (%)"
+    assert ws2.cell(row=1, column=6).value == "Eng ko'p uchraydigan xato"
+    q2_row = next(
+        row for row in range(2, 6) if ws2.cell(row=row, column=1).value == "2"
+    )
+    assert ws2.cell(row=q2_row, column=2).value == 25.0
+    assert ws2.cell(row=q2_row, column=5).value == 75.0
+    assert ws2.cell(row=q2_row, column=6).value == "C (2 ta)"
+    assert ws2.freeze_panes == "A2"
+
+
+def test_zip_deduplicates_identical_filenames(tmp_path):
+    from types import SimpleNamespace
+    from PIL import Image
+
+    from app.services.export_service import export_exam_zip
+
+    img_a = tmp_path / "a.jpg"
+    img_b = tmp_path / "b.jpg"
+    Image.new("RGB", (20, 20), color="white").save(str(img_a))
+    Image.new("RGB", (20, 20), color="black").save(str(img_b))
+
+    exam = SimpleNamespace(id=1, title="Dedup", group_name="9-A")
+    subs = [
+        SimpleNamespace(
+            student_name="Dup Oquvchi",
+            score=1.0,
+            total=1.0,
+            annotated_image_path=str(img_a),
+            renamed_filename="1_1 - Dup_Oquvchi.jpg",
+        ),
+        SimpleNamespace(
+            student_name="Dup Oquvchi",
+            score=1.0,
+            total=1.0,
+            annotated_image_path=str(img_b),
+            renamed_filename="1_1 - Dup_Oquvchi.jpg",
+        ),
+    ]
+
+    out = tmp_path / "dedup.zip"
+    export_exam_zip(exam, subs, str(out))
+
+    with zipfile.ZipFile(str(out)) as zf:
+        names = zf.namelist()
+    assert names == ["1_1 - Dup_Oquvchi.jpg", "1_1 - Dup_Oquvchi (2).jpg"]

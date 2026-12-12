@@ -3,8 +3,8 @@
 Warps a photographed answer sheet back to the canonical A4 reference using four
 ArUco corner markers, normalizes uneven illumination, reads the exam QR code,
 classifies closed (MCQ) bubbles into five states (filled / blank / double_mark
-/ low_confidence), crops handwriting regions for the student name and open
-answers, and produces an auto-renamed annotated JPG.
+/ low_confidence / uncertain), crops handwriting regions for the student name
+and open answers, and produces an auto-renamed annotated JPG.
 
 All normalized coordinates come from ``app.services.sheet_generator`` so the
 warp and the template_map share one canonical space:
@@ -16,9 +16,11 @@ warp and the template_map share one canonical space:
 
 from __future__ import annotations
 
+import base64
 import json
 import math
 import os
+import re
 from pathlib import Path
 
 import cv2
@@ -44,6 +46,7 @@ FILLED_THRESHOLD = 0.45          # single bubble clearly filled
 DOUBLE_MARK_THRESHOLD = 0.40     # >= this in 2+ bubbles => double mark
 BLANK_THRESHOLD = 0.18           # max fill < this => blank
 LOW_CONFIDENCE_GAP = 0.15        # top-2 margin below this => low confidence
+UNCERTAIN_THRESHOLD = 0.25       # fill between BLANK_THRESHOLD and this => uncertain
 CORE_RADIUS_RATIO = 0.72         # inner-core radius ratio (excludes outline ring)
 OPEN_BOX_BLANK_THRESHOLD = 0.008 # < 0.8% dark pixels => open box is blank
 
@@ -54,6 +57,22 @@ OPEN_BOX_BLANK_THRESHOLD = 0.008 # < 0.8% dark pixels => open box is blank
 
 class SheetDetectionError(Exception):
     """Raised when the answer sheet cannot be reliably located/read."""
+
+
+def read_image(path: str | os.PathLike) -> np.ndarray | None:
+    """Read an image safely from disk (Unicode/Windows-friendly, no open handles).
+
+    ``cv2.imread`` can fail for non-ASCII paths on Windows; reading bytes first
+    and decoding with ``cv2.imdecode`` avoids that and always releases the file
+    handle immediately.
+    """
+    try:
+        data = np.fromfile(path, dtype=np.uint8)
+    except (OSError, ValueError):
+        return None
+    if data.size == 0:
+        return None
+    return cv2.imdecode(data, cv2.IMREAD_COLOR)
 
 
 # ---------------------------------------------------------------------------
@@ -234,24 +253,30 @@ def _detect_markers_by_contours(
     return found
 
 
-def _detect_marker_centers(gray: np.ndarray) -> dict[int, tuple[float, float]]:
+def _detect_marker_centers(
+    gray: np.ndarray,
+    pre_detected: dict[int, dict] | None = None,
+) -> dict[int, tuple[float, float]]:
     """Find all four ArUco marker centers.
 
-    Strategy (tried in order, stopping once all four IDs are located):
-
-    1. ``cv2.aruco.ArucoDetector`` — handles perspective-rotated markers from
-       real phone photos.
-    2. Template matching — recovers upright markers on synthetic sheets where
-       ``detectMarkers`` occasionally drops one on content-rich pages.
-    3. Contour + template matching — rotation-robust fallback that finds square
-       markers and classifies each by warping it upright and matching the IDs.
+    Requires ``cv2.aruco.ArucoDetector`` to genuinely decode at least 3 of the
+    4 exact IDs ``{0, 1, 2, 3}`` before attempting template/contour recovery
+    for a single missing corner. This prevents external BMB/abiturient sheets
+    with plain square corner finder marks from falsely triggering ArUco OMR.
     """
-    centers = _detect_markers_opencv(gray)
+    detected = pre_detected if pre_detected is not None else _detect_markers_opencv(gray)
     required = {0, 1, 2, 3}
+    genuine_ids = required.intersection(detected.keys())
+    if len(genuine_ids) < 3:
+        return {}
+
+    centers: dict[int, tuple[float, float]] = {
+        mid: detected[mid]["center"] for mid in genuine_ids
+    }
     if required.issubset(centers.keys()):
         return centers
 
-    # 2. Upright template match for any still-missing ID.
+    # Only 1 marker missing: recover the 4th via upright template match or contours.
     for mid in required - centers.keys():
         found = _template_match_marker(gray, mid)
         if found is not None:
@@ -261,7 +286,6 @@ def _detect_marker_centers(gray: np.ndarray) -> dict[int, tuple[float, float]]:
     if required.issubset(centers.keys()):
         return centers
 
-    # 3. Rotation-robust contour detection for everything still missing.
     contour_found = _detect_markers_by_contours(gray)
     for mid, center in contour_found.items():
         if mid not in centers:
@@ -270,25 +294,29 @@ def _detect_marker_centers(gray: np.ndarray) -> dict[int, tuple[float, float]]:
 
 
 def is_aruco_sheet_present(image_bgr: np.ndarray) -> bool:
-    """Return True if all 4 canonical ArUco corner markers (IDs 0..3) are detected."""
+    """Return True if at least 3 of 4 ArUco markers decode genuinely and all 4 locate."""
     if image_bgr is None or image_bgr.size == 0:
         return False
     gray = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2GRAY)
     detected = _detect_markers_opencv(gray)
     required = {0, 1, 2, 3}
+    if len(required.intersection(detected.keys())) < 3:
+        return False
     if required.issubset(detected.keys()):
         return True
-    centers = _detect_marker_centers(gray)
+    centers = _detect_marker_centers(gray, pre_detected=detected)
     return required.issubset(centers.keys())
 
 
 def warp_document_fallback(image_bgr: np.ndarray) -> np.ndarray:
-    """Perspective-warp an external (non-ArUco) document sheet or enhance it.
+    """Perspective-warp an external (non-ArUco) full-page document or enhance it.
 
-    1. Attempts to detect the largest 4-corner paper/table contour via adaptive
-       thresholding + Canny edges and warps it upright.
-    2. If no clean 4-corner contour is found, applies gentle LAB CLAHE contrast
-       enhancement on the original image so clean scans never fail.
+    1. Only perspective-warps to a 4-corner contour when its area is at least
+       65% (``>= 0.65 * img_area``) of the image AND its bounding box spans near
+       the full page (``>= 72%`` of width and height) so inner tables (e.g.
+       ``36a-45b``) are never cropped out of the page.
+    2. Otherwise keeps the FULL original image intact with gentle LAB CLAHE
+       contrast enhancement so the header and all questions remain visible.
     """
     if image_bgr is None or image_bgr.size == 0:
         raise SheetDetectionError(
@@ -300,7 +328,7 @@ def warp_document_fallback(image_bgr: np.ndarray) -> np.ndarray:
     gray = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2GRAY)
     blurred = cv2.GaussianBlur(gray, (5, 5), 0)
 
-    # Combine Canny edges + Otsu threshold to catch both paper edges and printed tables
+    # Combine Canny edges + Otsu threshold to detect outer page boundaries
     edges = cv2.Canny(blurred, 50, 150)
     edges = cv2.dilate(edges, np.ones((3, 3), np.uint8), iterations=1)
     _, thresh = cv2.threshold(blurred, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
@@ -310,17 +338,23 @@ def warp_document_fallback(image_bgr: np.ndarray) -> np.ndarray:
 
     for mask in (edges, thresh):
         contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-        contours = sorted(contours, key=cv2.contourArea, reverse=True)[:10]
+        contours = sorted(contours, key=cv2.contourArea, reverse=True)[:15]
         for cnt in contours:
             area = float(cv2.contourArea(cnt))
-            if area < img_area * 0.20 or area > img_area * 0.99:
+            if area < img_area * 0.65 or area > img_area * 0.98:
                 continue
             peri = cv2.arcLength(cnt, True)
             approx = cv2.approxPolyDP(cnt, 0.02 * peri, True)
             if len(approx) == 4 and cv2.isContourConvex(approx):
-                if area > best_area:
-                    best_area = area
-                    best_quad = _order_square_points(approx)
+                _, _, bw, bh = cv2.boundingRect(approx)
+                if bw < w * 0.75 or bh < h * 0.75:
+                    continue
+                # Check aspect ratio is close to A4 (1.41)
+                aspect = bw / bh
+                if 1.2 < aspect < 1.6:
+                    if area > best_area:
+                        best_area = area
+                        best_quad = _order_square_points(approx)
                 break
 
     if best_quad is not None:
@@ -379,8 +413,8 @@ def warp_sheet(image_bgr: np.ndarray) -> np.ndarray:
 
     required = {0, 1, 2, 3}
     if not required.issubset(detected.keys()):
-        # Try the fallback center-based detection for any still-missing IDs.
-        centers = _detect_marker_centers(gray)
+        # Require at least 3 genuinely decoded ArUco IDs before attempting recovery.
+        centers = _detect_marker_centers(gray, pre_detected=detected)
         if not required.issubset(centers.keys()):
             raise SheetDetectionError(
                 "Titul varaqning 4 ta burchak belgisi (ArUco) to'liq ko'rinmadi. "
@@ -572,6 +606,18 @@ def classify_closed_questions(
         elif best_fill >= FILLED_THRESHOLD and gap >= LOW_CONFIDENCE_GAP:
             state = "filled"
             selected = best_opt
+        elif best_fill < UNCERTAIN_THRESHOLD:
+            state = "uncertain"
+            selected = best_opt if best_fill >= BLANK_THRESHOLD else None
+            anomalies.append(
+                {
+                    "question": q,
+                    "type": "uncertain",
+                    "best_fill": best_fill,
+                    "gap": gap,
+                    "fills": fills,
+                }
+            )
         else:
             state = "low_confidence"
             selected = best_opt if best_fill >= BLANK_THRESHOLD else None
@@ -734,6 +780,67 @@ def crop_handwriting_regions(
     return name_png, grid_bytes
 
 
+def crop_uncertain_rows(
+    warped_bgr: np.ndarray,
+    template_map: dict,
+    questions: list[str],
+) -> list[dict]:
+    """Crop one answer-row image per uncertain MCQ question.
+
+    Cropping the whole row (all option bubbles of a question) gives Vision OCR
+    the visual context needed to tell which bubble is actually marked. Rows are
+    only included when the question exists in ``template_map``.
+
+    Returns a list of ``{"question": str, "image_b64": str}`` dicts.
+    """
+    crops: list[dict] = []
+    closed = (template_map or {}).get("closed_questions", {}) or {}
+
+    for q in questions:
+        info = closed.get(q)
+        if not info:
+            continue
+        bubbles = info.get("bubbles", {}) or {}
+        if not bubbles:
+            continue
+
+        xs1: list[int] = []
+        ys1: list[int] = []
+        xs2: list[int] = []
+        ys2: list[int] = []
+        for cxn, cyn, rn in bubbles.values():
+            cx = int(_denorm_x(cxn))
+            cy = int(_denorm_y(cyn))
+            r = max(2, int(rn * W_PX))
+            pad = max(8, int(r * 0.8))
+            xs1.append(cx - r - pad)
+            ys1.append(cy - r - pad)
+            xs2.append(cx + r + pad)
+            ys2.append(cy + r + pad)
+
+        x1 = max(0, min(xs1))
+        y1 = max(0, min(ys1))
+        x2 = min(warped_bgr.shape[1], max(xs2))
+        y2 = min(warped_bgr.shape[0], max(ys2))
+        if x2 <= x1 or y2 <= y1:
+            continue
+
+        row_crop = warped_bgr[y1:y2, x1:x2]
+        ok, buf = cv2.imencode(
+            ".jpg", row_crop, [int(cv2.IMWRITE_JPEG_QUALITY), 92]
+        )
+        if not ok:
+            continue
+        crops.append(
+            {
+                "question": str(q),
+                "image_b64": base64.b64encode(buf.tobytes()).decode("ascii"),
+            }
+        )
+
+    return crops
+
+
 # ---------------------------------------------------------------------------
 # Annotation & auto-rename save
 # ---------------------------------------------------------------------------
@@ -790,7 +897,8 @@ def annotate_and_save(
     annotated = warped_bgr.copy()
 
     # ---- Top banner ------------------------------------------------------
-    banner_text = f"{student_name} | Natija: {score_str}/{total_str} ({percentage}%)"
+    pct_str = f"{percentage:g}"
+    banner_text = f"{student_name} | {score_str}/{total_str} ({pct_str}%)"
     banner_h = 44
     font_scale = max(0.45, min(0.85, 0.75 * (annotated.shape[1] / float(W_PX))))
     cv2.rectangle(annotated, (0, 0), (annotated.shape[1], banner_h), (30, 30, 30), -1)
@@ -805,6 +913,10 @@ def annotate_and_save(
     )
 
     # ---- Bubble annotations ---------------------------------------------
+    # Visual verdict per question:
+    #   green  -> marked answer is correct (or unverifiable, no key given)
+    #   red    -> marked answer differs from the answer key
+    #   amber  -> uncertain / low-confidence / double-marked / blank
     closed = (template_map or {}).get("closed_questions", {}) or {}
     for q, info in closed.items():
         stype = info.get("type", "mcq_4")
@@ -812,27 +924,65 @@ def annotate_and_save(
         ans = answers.get(q, {})
         state = ans.get("state", "blank")
         selected = ans.get("selected")
+        sel_str = str(selected).strip().upper() if selected is not None else None
         true_answer = _true_answer_for(q, grading_result)
+        true_str = str(true_answer).strip().upper() if true_answer is not None else None
 
+        verdict = "neutral"
+        if state == "filled" and sel_str:
+            if true_str is None:
+                verdict = "neutral"
+            elif sel_str == true_str:
+                verdict = "correct"
+            else:
+                verdict = "wrong"
+        elif state in ("uncertain", "low_confidence", "double_mark", "blank"):
+            verdict = "review"
+
+        selected_center: tuple[int, int, int] | None = None
         for opt, (cxn, cyn, rn) in bubbles.items():
             cx = int(_denorm_x(cxn))
             cy = int(_denorm_y(cyn))
             r = max(1, int(rn * W_PX))
+            opt_str = str(opt).strip().upper()
 
-            if state == "filled" and opt == selected:
-                color = (0, 200, 0)   # green — marked answer
-            elif state == "double_mark":
-                color = (0, 0, 255)   # red — double mark
-            elif state == "low_confidence":
-                color = (0, 165, 255) # amber — needs review
+            if state == "filled" and sel_str and opt_str == sel_str:
+                color = (0, 200, 0) if verdict != "wrong" else (0, 0, 255)
+                selected_center = (cx, cy, r)
+            elif verdict == "review":
+                color = (0, 165, 255)  # amber — needs human review
             else:
-                color = (120, 120, 120)  # gray — blank/unmarked
+                color = (120, 120, 120)  # gray — unmarked
 
             cv2.circle(annotated, (cx, cy), r, color, 2)
 
             # True-answer indicator (small green dot) when we know the key.
-            if true_answer is not None and opt == true_answer:
+            if true_str is not None and opt_str == true_str:
                 cv2.circle(annotated, (cx, cy), max(1, r // 3), (0, 220, 0), -1)
+
+        # Compact tick / cross next to the selected bubble for quick review.
+        if selected_center is not None and verdict in ("correct", "wrong"):
+            cx, cy, r = selected_center
+            mx = cx + r + 10
+            if verdict == "correct":
+                cv2.line(
+                    annotated, (mx, cy), (mx + 5, cy + 7), (0, 200, 0), 2, cv2.LINE_AA
+                )
+                cv2.line(
+                    annotated,
+                    (mx + 5, cy + 7),
+                    (mx + 16, cy - 8),
+                    (0, 200, 0),
+                    2,
+                    cv2.LINE_AA,
+                )
+            else:
+                cv2.line(
+                    annotated, (mx, cy - 8), (mx + 14, cy + 8), (0, 0, 255), 2, cv2.LINE_AA
+                )
+                cv2.line(
+                    annotated, (mx, cy + 8), (mx + 14, cy - 8), (0, 0, 255), 2, cv2.LINE_AA
+                )
 
     # ---- External non-ArUco summary overlay ------------------------------
     if not closed and per_question:
@@ -843,9 +993,17 @@ def annotate_and_save(
     renamed_filename = _build_renamed_filename(score, total, student_name)
     saved_path = str(Path(output_dir) / renamed_filename)
 
-    ok = cv2.imwrite(saved_path, annotated, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
+    ok, buf = cv2.imencode(".jpg", annotated, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
     if not ok:
         raise RuntimeError(f"Annotated rasmni saqlashda xatolik: {saved_path}")
+    try:
+        # Write bytes ourselves: Unicode-safe on Windows and the handle is
+        # always closed before the file is uploaded or re-read.
+        Path(saved_path).write_bytes(buf.tobytes())
+    except OSError as exc:
+        raise RuntimeError(
+            f"Annotated rasmni saqlashda xatolik: {saved_path} ({exc})"
+        ) from exc
 
     return saved_path, renamed_filename
 

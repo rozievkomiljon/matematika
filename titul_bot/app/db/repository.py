@@ -8,6 +8,7 @@ agnostic.
 
 import os
 import re
+from typing import Any
 
 import cv2
 import numpy as np
@@ -37,6 +38,13 @@ def _sanitize_student_name(name: str) -> str:
 def _build_renamed_filename(score: float, total: float, student_name: str) -> str:
     """``{score_str}_{total_str} - {sanitized_student_name}.jpg``."""
     return f"{_num_str(score)}_{_num_str(total)} - {_sanitize_student_name(student_name)}.jpg"
+
+
+def build_renamed_filename(
+    score: float, total: float, student_name: str
+) -> str:
+    """Public helper returning the canonical annotated-JPG filename."""
+    return _build_renamed_filename(score, total, student_name)
 
 
 # ---------------------------------------------------------------------------
@@ -239,7 +247,9 @@ async def get_exams_by_teacher(
     session: AsyncSession, *, teacher_id: int
 ) -> list[Exam]:
     result = await session.execute(
-        select(Exam).where(Exam.teacher_id == teacher_id).order_by(Exam.created_at.desc())
+        select(Exam)
+        .where(Exam.teacher_id == teacher_id)
+        .order_by(Exam.created_at.desc(), Exam.id.desc())
     )
     return list(result.scalars().all())
 
@@ -355,11 +365,197 @@ async def update_submission_name_or_score(
     return submission
 
 
+def _is_unknown_student_name(name: str | None) -> bool:
+    """True for OCR fallbacks such as ``Noma'lum`` / ``Nomalum``."""
+    compact = re.sub(r"['’‘ʻʼ`´ˈ\s]+", "", (name or "").lower())
+    return compact.startswith("nomalum")
+
+
+async def get_review_queue(
+    session: AsyncSession, *, exam_id: int
+) -> list[Submission]:
+    """Flagged submissions for the teacher review queue.
+
+    A submission is flagged when the student name could not be recognised
+    (``Noma'lum``) or when OMR/OCR produced anomalies (blank / uncertain /
+    double-marked / low-confidence questions). Oldest scans are reviewed first.
+    """
+    submissions = await get_submissions_by_exam(session, exam_id=exam_id)
+    flagged = [
+        sub
+        for sub in reversed(submissions)
+        if _is_unknown_student_name(sub.student_name)
+        or _is_unknown_student_name(sub.raw_ocr_name)
+        or bool(sub.anomalies_json)
+    ]
+    return flagged
+
+
+async def update_submission_question(
+    session: AsyncSession,
+    *,
+    submission_id: int,
+    question: str,
+    correct: bool | None = None,
+    answer: str | None = None,
+    output_dir: str = "uploads/annotated",
+) -> Submission | None:
+    """Set a single question correct/wrong or to a new answer, then re-grade.
+
+    Either ``correct`` (toggle ✅/❌) or ``answer`` (typed value) must be given.
+    The whole submission is re-scored from its saved answers against
+    ``Exam.answer_key_json``, then the annotated JPG and auto-rename filename
+    are regenerated so the teacher's card is refreshed immediately.
+    """
+    from app.services.math_grader import are_math_equivalent
+    from app.services.omr_engine import annotate_and_save
+
+    sub = await get_submission(session, submission_id=submission_id)
+    if sub is None:
+        return None
+
+    exam = await get_exam(session, exam_id=sub.exam_id)
+    answer_key = (exam.answer_key_json or {}) if exam else {}
+    template_map = (exam.template_map_json or {}) if exam else {}
+
+    closed_key: dict[str, Any] = dict((answer_key.get("closed") or {}))
+    open_key: dict[str, Any] = dict((answer_key.get("open") or {}))
+    if not closed_key and not open_key and isinstance(answer_key, dict):
+        for key, value in answer_key.items():
+            key_str = str(key).strip()
+            value_str = str(value).strip()
+            if re.match(r"^\d+$", key_str) and re.match(
+                r"^[A-Fa-f]$", value_str, re.IGNORECASE
+            ):
+                closed_key[key_str] = value_str.upper()
+            else:
+                open_key[key_str] = value_str
+
+    q_str = str(question)
+    if q_str not in closed_key and q_str not in open_key:
+        # Unknown question label: nothing to re-grade against.
+        return sub
+    is_open = q_str in open_key
+
+    ans_json = dict(sub.answers_json or {})
+    closed_saved = dict(ans_json.get("closed") or {})
+    open_saved = dict(ans_json.get("open") or {})
+    overridden = [str(o) for o in (ans_json.get("overridden") or [])]
+
+    key_value = open_key.get(q_str) if is_open else closed_key.get(q_str)
+
+    if answer is not None:
+        new_value = str(answer).strip()
+        if not is_open:
+            new_value = new_value.upper()
+    elif correct is not None:
+        # Marking "wrong" stores a blank so it cannot accidentally re-score.
+        new_value = str(key_value) if (correct and key_value is not None) else ""
+    else:
+        return sub
+
+    if is_open:
+        open_saved[q_str] = new_value
+    else:
+        closed_saved[q_str] = new_value
+
+    def _is_correct(q: str) -> bool:
+        if q in closed_key:
+            got = str(closed_saved.get(q) or "").strip().upper()
+            expected = str(closed_key[q]).strip().upper()
+            return bool(got) and got == expected
+        if q in open_key:
+            got = open_saved.get(q)
+            if got is None or str(got).strip() == "":
+                return False
+            return are_math_equivalent(got, open_key[q])
+        return False
+
+    score = 0.0
+    total = 0.0
+    wrong: list[str] = []
+    for q in closed_key:
+        total += 1.0
+        if _is_correct(str(q)):
+            score += 1.0
+        else:
+            wrong.append(str(q))
+    for q in open_key:
+        total += 1.0
+        if _is_correct(str(q)):
+            score += 1.0
+        else:
+            wrong.append(str(q))
+
+    if total <= 0:
+        return sub
+
+    if _is_correct(q_str):
+        if q_str not in overridden:
+            overridden.append(q_str)
+    else:
+        overridden = [o for o in overridden if o != q_str]
+
+    anomalies = sub.anomalies_json
+    if isinstance(anomalies, list):
+        anomalies = [
+            a
+            for a in anomalies
+            if not (isinstance(a, dict) and str(a.get("question")) == q_str)
+        ]
+
+    answers_view: dict[str, dict] = {}
+    for q in closed_key:
+        value = closed_saved.get(str(q))
+        selected = str(value).strip().upper() if value not in (None, "") else None
+        answers_view[str(q)] = {
+            "state": "filled" if selected else "blank",
+            "selected": selected,
+        }
+
+    sub.answers_json = {
+        "closed": closed_saved,
+        "open": open_saved,
+        "wrong": wrong,
+        "overridden": overridden,
+    }
+    sub.anomalies_json = anomalies
+    sub.score = score
+    sub.total = total
+    sub.percentage = round((score / total) * 100, 2) if total > 0 else 0.0
+    sub.renamed_filename = _build_renamed_filename(score, total, sub.student_name)
+
+    os.makedirs(output_dir, exist_ok=True)
+    base_img = _load_annotation_canvas(sub)
+    saved_path, renamed_filename = annotate_and_save(
+        base_img,
+        template_map or {},
+        {
+            "score": score,
+            "total": total,
+            "percentage": sub.percentage,
+            "answers": answers_view,
+            "anomalies": anomalies or [],
+            "answer_key": answer_key,
+        },
+        sub.student_name,
+        output_dir,
+    )
+    sub.annotated_image_path = saved_path
+    sub.renamed_filename = renamed_filename
+
+    await session.flush()
+    await session.refresh(sub)
+    return sub
+
+
 def _load_annotation_canvas(sub: Submission) -> np.ndarray:
     """Load an existing annotated/raw image if present, or fall back to a blank A4 canvas."""
+    from app.services.omr_engine import read_image
+
     for candidate in (sub.annotated_image_path, sub.raw_image_path):
         if candidate and os.path.exists(candidate):
-            img = cv2.imread(candidate)
+            img = read_image(candidate)
             if img is not None:
                 return img
     return np.full((1754, 1240, 3), 255, dtype=np.uint8)
