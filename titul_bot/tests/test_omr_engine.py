@@ -41,6 +41,10 @@ from app.services.omr_engine import (
     warp_document_fallback,
     warp_sheet,
 )
+from app.services.ocr_service import (
+    OpenAICompatibleVisionOCR,
+    _parse_json_safe,
+)
 
 # ---------------------------------------------------------------------------
 # Layout helpers
@@ -353,3 +357,221 @@ def test_annotate_and_save_empty_template_map_draws_overlay(tmp_path):
     assert rendered is not None
     # Bottom overlay strip was drawn (not solid white 255)
     assert rendered[-40:, :, :].mean() < 200
+
+
+def test_plain_square_corner_marks_raise_sheet_detection_error():
+    """External BMB sheets with 4 plain square corner marks must NOT pass as ArUco."""
+    from app.services.sheet_generator import MARKER_CENTERS, MARKER_SIZE_PX
+
+    bmb = np.full((H_PX, W_PX, 3), 255, dtype=np.uint8)
+    half = MARKER_SIZE_PX // 2
+    for cx, cy in MARKER_CENTERS.values():
+        # Draw nested square BMB-style corner finder marks (not ArUco dictionary IDs)
+        cv2.rectangle(bmb, (cx - half, cy - half), (cx + half, cy + half), (0, 0, 0), -1)
+        cv2.rectangle(
+            bmb,
+            (cx - half + 8, cy - half + 8),
+            (cx + half - 8, cy + half - 8),
+            (255, 255, 255),
+            -1,
+        )
+        cv2.rectangle(
+            bmb,
+            (cx - half + 16, cy - half + 16),
+            (cx + half - 16, cy + half - 16),
+            (0, 0, 0),
+            -1,
+        )
+
+    assert is_aruco_sheet_present(bmb) is False
+    with pytest.raises(SheetDetectionError):
+        warp_sheet(bmb)
+
+
+def test_warp_document_fallback_does_not_crop_inner_table():
+    """An inner ~40% bordered box must NOT trigger cropping that loses header/questions."""
+    h, w = 1400, 1000
+    page = np.full((h, w, 3), 255, dtype=np.uint8)
+    # Header text near the top of the page (outside the inner table)
+    cv2.putText(page, "ISM VA FAMILIYA", (80, 110), cv2.FONT_HERSHEY_SIMPLEX, 1.4, (0, 0, 0), 3)
+    # Large inner bordered rectangle (~40% area: 800x700 = 560,000 / 1,400,000 = 40%)
+    cv2.rectangle(page, (100, 620), (900, 1320), (0, 0, 0), 3)
+
+    out = warp_document_fallback(page)
+    assert out.shape == page.shape
+    # Verify header pixels at top are still intact (not cropped away)
+    assert out[60:140, 60:550].min() < 50
+
+
+# ---------------------------------------------------------------------------
+# Hybrid CV + region-cropped OCR helpers
+# ---------------------------------------------------------------------------
+
+
+def test_parse_json_safe_handles_fences_text_and_latex():
+    assert _parse_json_safe('{"a": 1}', {}) == {"a": 1}
+
+    fenced = "```json\n{\"b\": 2}\n```"
+    assert _parse_json_safe(fenced, {}) == {"b": 2}
+
+    with_prose = 'Here you go: {"c": 3} — done.'
+    assert _parse_json_safe(with_prose, {}) == {"c": 3}
+
+    trailing = '{"d": 4, "items": [1, 2,],}'
+    assert _parse_json_safe(trailing, {}) == {"d": 4, "items": [1, 2]}
+
+    latex = '{"value": "\\sqrt{2} + \\frac{1}{2}"}'
+    parsed = _parse_json_safe(latex, {})
+    assert parsed["value"] == "\\sqrt{2} + \\frac{1}{2}"
+
+    escaped_latex = '{"value": "\\\\sqrt{3}"}'
+    assert _parse_json_safe(escaped_latex, {})["value"] == "\\sqrt{3}"
+
+    assert _parse_json_safe("not json at all", {"fallback": True}) == {
+        "fallback": True
+    }
+
+
+def _build_open_grid_png(labels: int = 3) -> bytes:
+    """Build a grid PNG matching crop_handwriting_regions layout.
+
+    Cells for labels 0 and 2 contain ink; cell 1 is left blank.
+    """
+    box_w, box_h = 130, 46
+    col_gap, row_gap, label_h = 24, 18, 26
+    n_cols = 2
+    n_rows = (labels + n_cols - 1) // n_cols
+    grid_w = n_cols * box_w + col_gap + 60
+    grid_h = n_rows * (label_h + box_h) + (n_rows - 1) * row_gap + label_h + 60
+    grid = np.full((grid_h, grid_w, 3), 255, dtype=np.uint8)
+
+    for idx in (0, 2):
+        row, col = divmod(idx, n_cols)
+        gx = 30 + col * (box_w + col_gap)
+        gy = 30 + row * (label_h + box_h + row_gap) + label_h
+        cv2.rectangle(
+            grid,
+            (gx + 14, gy + 10),
+            (gx + 114, gy + 36),
+            (0, 0, 0),
+            -1,
+        )
+
+    ok, buf = cv2.imencode(".png", grid)
+    assert ok
+    return buf.tobytes()
+
+
+def test_has_ink_filters_blank_boxes():
+    detector = OpenAICompatibleVisionOCR(
+        api_base_url="http://example.invalid",
+        api_key="test",
+        model="test-model",
+        fallback_base_url="",
+        fallback_api_key="",
+        fallback_model="",
+    )
+    assert detector._has_ink(np.full((20, 30), 255, dtype=np.uint8)) is False
+    inked = np.full((20, 30), 255, dtype=np.uint8)
+    inked[5:15, 5:15] = 0
+    assert detector._has_ink(inked) is True
+
+
+def test_prepare_crop_batches_skips_blank_crops():
+    detector = OpenAICompatibleVisionOCR(
+        api_base_url="http://example.invalid",
+        api_key="test",
+        model="test-model",
+        fallback_base_url="",
+        fallback_api_key="",
+        fallback_model="",
+    )
+    grid_bytes = _build_open_grid_png(labels=3)
+
+    batches = detector._prepare_crop_batches(
+        grid_bytes, ["36a", "36b", "37a"], max_batch_size=2
+    )
+
+    assert [b["labels"] for b in batches] == [["36a", "36b"], ["37a"]]
+    # Batch 1: ink in the first cell, blank second cell is encoded as "".
+    assert batches[0]["crops_b64"][0]
+    assert batches[0]["crops_b64"][1] == ""
+    # Batch 2: single inked cell.
+    assert batches[1]["crops_b64"][0]
+
+
+def _verdict_template_map() -> dict:
+    def bubble(nx: float, ny: float) -> tuple[float, float, float]:
+        return (nx, ny, 0.012)
+
+    return {
+        "closed_questions": {
+            "1": {"type": "mcq_4", "bubbles": {"A": bubble(0.30, 0.10), "B": bubble(0.45, 0.10)}},
+            "2": {"type": "mcq_4", "bubbles": {"A": bubble(0.30, 0.22), "B": bubble(0.45, 0.22)}},
+            "3": {"type": "mcq_4", "bubbles": {"A": bubble(0.30, 0.34), "B": bubble(0.45, 0.34)}},
+            "4": {"type": "mcq_4", "bubbles": {"A": bubble(0.30, 0.46), "B": bubble(0.45, 0.46)}},
+        }
+    }
+
+
+def _patch_has_color(img, cx: int, cy: int, kind: str) -> bool:
+    patch = img[max(0, cy - 4) : cy + 5, max(0, cx - 4) : cx + 5]
+    for b, g, r in patch.reshape(-1, 3).astype(int):
+        if kind == "green" and g > b + 60 and g > r + 60:
+            return True
+        if kind == "red" and r > b + 60 and r > g + 60:
+            return True
+        if kind == "amber" and r > 150 and 80 <= g <= 235 and b < 140:
+            return True
+    return False
+
+
+def test_annotate_verdict_colors_and_banner(tmp_path):
+    """Correct -> green, wrong -> red, blank/uncertain -> amber, top banner drawn."""
+    img = np.full((H_PX, W_PX, 3), 255, dtype=np.uint8)
+    tm = _verdict_template_map()
+    grading = {
+        "score": 1.0,
+        "total": 4.0,
+        "percentage": 25.0,
+        "answers": {
+            "1": {"state": "filled", "selected": "A"},
+            "2": {"state": "filled", "selected": "B"},
+            "3": {"state": "blank", "selected": None},
+            "4": {"state": "uncertain", "selected": "A"},
+        },
+        "anomalies": [
+            {"question": "3", "type": "blank"},
+            {"question": "4", "type": "uncertain"},
+        ],
+        "answer_key": {"closed": {"1": "A", "2": "C", "3": "A", "4": "A"}},
+    }
+
+    saved_path, renamed = annotate_and_save(
+        img, tm, grading, "Karimov Alisher", str(tmp_path)
+    )
+    assert renamed == "1_4 - Karimov_Alisher.jpg"
+    rendered = cv2.imread(saved_path)
+    assert rendered is not None
+
+    # Compact top banner (dark strip with white text).
+    assert rendered[:20, :, :].mean() < 120
+
+    def top_of(q: str, opt: str) -> tuple[int, int]:
+        nx, ny, rn = tm["closed_questions"][q]["bubbles"][opt]
+        cx = int(_denorm_x(nx))
+        cy = int(_denorm_y(ny))
+        r = max(1, int(rn * W_PX))
+        return cx, cy - r
+
+    cx, cy = top_of("1", "A")
+    assert _patch_has_color(rendered, cx, cy, "green")
+
+    cx, cy = top_of("2", "B")
+    assert _patch_has_color(rendered, cx, cy, "red")
+
+    cx, cy = top_of("3", "A")
+    assert _patch_has_color(rendered, cx, cy, "amber")
+
+    cx, cy = top_of("4", "A")
+    assert _patch_has_color(rendered, cx, cy, "amber")

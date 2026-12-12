@@ -14,6 +14,7 @@ import hashlib
 import hmac
 import html
 import json
+import logging
 import os
 import urllib.parse
 from contextlib import asynccontextmanager
@@ -41,13 +42,18 @@ from app.services.omr_engine import (
     warp_document_fallback,
     classify_closed_questions,
     crop_handwriting_regions,
+    crop_uncertain_rows,
     annotate_and_save,
+    read_image,
     SheetDetectionError,
 )
 from app.services.ocr_service import get_ocr_provider, full_sheet_to_grader_inputs
 from app.services.math_grader import grade_submission
 from app.services.roster_matcher import match_student_name
 from app.services.cleanup_service import cleanup_old_files
+
+
+logger = logging.getLogger(__name__)
 
 
 # ---------------------------------------------------------------------------
@@ -57,7 +63,9 @@ from app.services.cleanup_service import cleanup_old_files
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     await init_db()
-    await asyncio.to_thread(cleanup_old_files)
+    await asyncio.to_thread(
+        cleanup_old_files, ("uploads", "exports"), settings.CLEANUP_MAX_AGE_DAYS
+    )
     try:
         yield
     finally:
@@ -176,9 +184,12 @@ async def api_scan(
 
     # --- Read image --------------------------------------------------------
     contents = await file.read()
-    nparr = np.frombuffer(contents, np.uint8)
-    image_bgr = await asyncio.to_thread(cv2.imdecode, nparr, cv2.IMREAD_COLOR)
-    if image_bgr is None:
+    try:
+        nparr = np.frombuffer(contents, np.uint8)
+        image_bgr = await asyncio.to_thread(cv2.imdecode, nparr, cv2.IMREAD_COLOR)
+    except (cv2.error, ValueError, TypeError) as exc:
+        raise HTTPException(status_code=400, detail="Could not decode image") from exc
+    if image_bgr is None or image_bgr.size == 0:
         raise HTTPException(status_code=400, detail="Could not decode image")
 
     # --- OMR pipeline (ArUco or external non-ArUco fallback) ---------------
@@ -191,39 +202,124 @@ async def api_scan(
         aruco_ok = True
     except SheetDetectionError:
         aruco_ok = False
-        warped = await asyncio.to_thread(warp_document_fallback, image_bgr)
-
-    if aruco_ok:
-        if not exam.template_map_json:
+        try:
+            warped = await asyncio.to_thread(warp_document_fallback, image_bgr)
+        except (SheetDetectionError, cv2.error) as exc:
             raise HTTPException(
-                status_code=400,
-                detail="Exam has no template_map. Generate the PDF first.",
-            )
-        template_map = exam.template_map_json
-        closed_result = await asyncio.to_thread(
-            classify_closed_questions, warped, template_map
-        )
-        name_png, open_grid_png, non_blank_labels, blank_labels = await asyncio.to_thread(
-            crop_handwriting_regions, warped, template_map, return_details=True
-        )
+                status_code=422,
+                detail="Sheet could not be detected. Please retake a clear, well-lit photo.",
+            ) from exc
 
-        ocr_result = await provider.extract_name_and_open_answers(
-            name_png, open_grid_png, non_blank_labels
-        )
-        open_answers_map = ocr_result.setdefault("open_answers", {})
-        for lbl in blank_labels:
-            open_answers_map.setdefault(
-                lbl, {"value": "", "confidence": 0.0, "status": "blank"}
+    try:
+        if aruco_ok:
+            if not exam.template_map_json:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Exam has no template_map. Generate the PDF first.",
+                )
+            template_map = exam.template_map_json
+            closed_result = await asyncio.to_thread(
+                classify_closed_questions, warped, template_map
             )
-    else:
-        ok, buf = await asyncio.to_thread(
-            cv2.imencode, ".jpg", warped, [int(cv2.IMWRITE_JPEG_QUALITY), 90]
-        )
-        warped_bytes = buf.tobytes() if ok else contents
-        full_result = await provider.extract_full_sheet(
-            warped_bytes, exam.sections_json or [], answer_key
-        )
-        closed_result, ocr_result = full_sheet_to_grader_inputs(full_result)
+            # Route only borderline (uncertain) MCQ rows to Vision OCR.
+            uncertain_questions = [
+                q
+                for q, ans in closed_result.get("answers", {}).items()
+                if ans.get("state") == "uncertain"
+            ]
+            if uncertain_questions and hasattr(provider, "_vision_json_multi"):
+                crops = await asyncio.to_thread(
+                    crop_uncertain_rows, warped, template_map, uncertain_questions
+                )
+                if crops:
+                    try:
+                        uncertain_ocr = await provider._vision_json_multi(
+                            images_b64=[c["image_b64"] for c in crops],
+                            prompt=(
+                                "Each image shows one row of answer bubbles from a math "
+                                "exam sheet (options A-D or A-F). Identify the single "
+                                "clearly marked bubble. Return ONLY strict JSON: "
+                                '{"answers": {"<question>": {"selected": '
+                                '"A"|"B"|"C"|"D"|"E"|"F"|null, "confidence": 0.0-1.0}}}. '
+                                "Images in order correspond to questions: "
+                                f"{[c['question'] for c in crops]}. "
+                                "Use null when no bubble is clearly marked."
+                            ),
+                            fallback={"answers": {}},
+                            max_tokens=2048,
+                        )
+                        for q, ocr_ans in (uncertain_ocr.get("answers", {}) or {}).items():
+                            qs = str(q)
+                            entry = closed_result.get("answers", {}).get(qs)
+                            if entry is None or not isinstance(ocr_ans, dict):
+                                continue
+                            selected = ocr_ans.get("selected")
+                            try:
+                                confidence = float(ocr_ans.get("confidence", 0.0) or 0.0)
+                            except (TypeError, ValueError):
+                                confidence = 0.0
+                            if selected and confidence > 0.7:
+                                entry["selected"] = str(selected).strip().upper()
+                                entry["state"] = "filled"
+                                entry["confidence"] = confidence
+                                closed_result["anomalies"] = [
+                                    a
+                                    for a in closed_result.get("anomalies", [])
+                                    if str(a.get("question")) != qs
+                                ]
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning("Uncertain MCQ OCR fallback failed: %s", exc)
+
+            name_png, open_grid_png, non_blank_labels, blank_labels = await asyncio.to_thread(
+                crop_handwriting_regions, warped, template_map, return_details=True
+            )
+
+            supports_batched = (
+                hasattr(provider, "extract_open_answers_batched")
+                and open_grid_png is not None
+            )
+            ocr_result = await provider.extract_name_and_open_answers(
+                name_png,
+                None if supports_batched else open_grid_png,
+                [] if supports_batched else non_blank_labels,
+            )
+            if supports_batched:
+                try:
+                    batched = await provider.extract_open_answers_batched(
+                        open_grid_png, non_blank_labels, max_batch_size=4
+                    )
+                    ocr_result.setdefault("open_answers", {}).update(
+                        batched.get("open_answers", {})
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(
+                        "Batched region OCR failed, falling back to grid OCR: %s", exc
+                    )
+                    grid_result = await provider.extract_name_and_open_answers(
+                        name_png, open_grid_png, non_blank_labels
+                    )
+                    ocr_result["open_answers"] = grid_result.get("open_answers", {})
+            open_answers_map = ocr_result.setdefault("open_answers", {})
+            for lbl in blank_labels:
+                open_answers_map.setdefault(
+                    lbl, {"value": "", "confidence": 0.0, "status": "blank"}
+                )
+        else:
+            ok, buf = await asyncio.to_thread(
+                cv2.imencode, ".jpg", warped, [int(cv2.IMWRITE_JPEG_QUALITY), 90]
+            )
+            warped_bytes = buf.tobytes() if ok else contents
+            full_result = await provider.extract_full_sheet(
+                warped_bytes, exam.sections_json or [], answer_key
+            )
+            closed_result, ocr_result = full_sheet_to_grader_inputs(full_result)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=502, detail=str(exc))
+    except (SheetDetectionError, cv2.error) as exc:
+        raise HTTPException(
+            status_code=422,
+            detail="Sheet could not be read. Please retake a clear, well-lit photo.",
+        ) from exc
 
     raw_ocr_name = ocr_result.get("student_name") or "Noma'lum"
     student_name = match_student_name(raw_ocr_name, effective_roster)
@@ -357,7 +453,7 @@ async def api_patch_submission(
 
     base = np.zeros((1754, 1240, 3), dtype=np.uint8)
     if annotated_image_path and os.path.exists(annotated_image_path):
-        loaded = cv2.imread(annotated_image_path)
+        loaded = read_image(annotated_image_path)
         if loaded is not None:
             base = loaded
 

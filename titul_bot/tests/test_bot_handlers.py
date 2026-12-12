@@ -186,7 +186,7 @@ class BotHarness:
         self.bot.download_file = AsyncMock(side_effect=self._fake_download)
         self._download_payload: bytes = b""
 
-    async def _fake_download(self, file_path: str):
+    async def _fake_download(self, file_path: str, **kwargs):
         return io.BytesIO(self._download_payload)
 
     def set_download_bytes(self, payload: bytes) -> None:
@@ -234,6 +234,36 @@ class BotHarness:
         await self.dp.feed_update(self.bot, Update(update_id=self._update_id, message=msg))
         return self.session.calls[before:]
 
+    async def send_album(
+        self, image_bytes: bytes, count: int = 2, media_group_id: str | None = None
+    ) -> list[object]:
+        """Feed an album (media group) of ``count`` photo messages."""
+        self.set_download_bytes(image_bytes)
+        before = len(self.session.calls)
+        mgid = media_group_id or f"album_{self._update_id + 1}"
+        for _ in range(count):
+            self._update_id += 1
+            self._msg_id += 1
+            msg = Message(
+                message_id=self._msg_id,
+                date=datetime.now(timezone.utc),
+                chat=self.chat,
+                from_user=self.user,
+                media_group_id=mgid,
+                photo=[
+                    PhotoSize(
+                        file_id="photo_large",
+                        file_unique_id=f"u_large_{self._msg_id}",
+                        width=1240,
+                        height=1754,
+                    )
+                ],
+            )
+            await self.dp.feed_update(
+                self.bot, Update(update_id=self._update_id, message=msg)
+            )
+        return self.session.calls[before:]
+
     async def tap(self, data: str, on_message: Message | None = None) -> list[object]:
         self._update_id += 1
         self._cb_id += 1
@@ -268,6 +298,12 @@ class BotHarness:
 
         key = StorageKey(bot_id=self.bot.id, chat_id=self.chat.id, user_id=self.user.id)
         return await self.dp.storage.get_state(key)
+
+    async def get_data(self) -> dict:
+        from aiogram.fsm.storage.base import StorageKey
+
+        key = StorageKey(bot_id=self.bot.id, chat_id=self.chat.id, user_id=self.user.id)
+        return await self.dp.storage.get_data(key)
 
     async def close(self) -> None:
         await self.bot.session.close()
@@ -478,6 +514,17 @@ def test_group_management_and_photo_scan_rename_override_export():
             zip_doc = next(c for c in calls if isinstance(c, SendDocument))
             assert zip_doc.document.filename.endswith(".zip")
 
+            # Analytics dashboard card
+            calls = await h.tap(f"dashboard:analytics:{exam_id}")
+            analytics_call = next(
+                c
+                for c in calls
+                if isinstance(c, (EditMessageText, SendMessage))
+                and "Tahlil:" in c.text
+            )
+            assert "Qatnashchilar" in analytics_call.text
+            assert "Ball taqsimoti" in analytics_call.text
+
             # Verify group stats renders valid HTML
             calls = await h.tap(f"group:stats:{group_id}")
             assert any(isinstance(c, EditMessageText) and "Valiyev Bobur" in c.text for c in calls)
@@ -492,8 +539,21 @@ def test_group_management_and_photo_scan_rename_override_export():
 
             await h.tap(f"dashboard:editkey:{exam_id}")
             calls = await h.send_text("1A 2A 3A 4A 5B")
+            key_msg = next(
+                c
+                for c in calls
+                if isinstance(c, SendMessage) and "Kalit saqlandi" in c.text
+            )
+            regrade_cb = next(
+                btn.callback_data
+                for row in key_msg.reply_markup.inline_keyboard
+                for btn in row
+                if btn.callback_data and btn.callback_data.startswith("regrade:run:")
+            )
+            calls = await h.tap(regrade_cb)
             assert any(
-                isinstance(c, SendMessage) and "1</b> ta skanerlangan varaq" in c.text
+                isinstance(c, (SendMessage, EditMessageText))
+                and "Qayta hisoblash yakunlandi" in c.text
                 for c in calls
             )
             async with async_session_factory() as session:
@@ -591,6 +651,573 @@ def test_non_aruco_external_sheet_fallback_scan():
                 assert sub.total == 5.0
                 assert sub.percentage == 60.0
                 assert sub.renamed_filename == "3_5 - Mock_O'quvchi.jpg"
+        finally:
+            settings.OCR_MODE = prev_ocr
+            await h.close()
+            await engine.dispose()
+
+    asyncio.run(_run())
+
+
+def test_second_photo_after_rename_preserves_active_exam_id(monkeypatch):
+    """Sending a 2nd photo right after renaming/editing still remembers active_exam_id."""
+    async def _run():
+        prev_ocr = settings.OCR_MODE
+        settings.OCR_MODE = "mock"
+        h = BotHarness(user_id=888004, full_name="Persist Teacher")
+        try:
+            await h.send_text("➕ Yangi imtihon")
+            await h.send_text("Persist Exam")
+            await h.send_text("P-1")
+            await h.tap("preset:custom")
+            await h.send_text("10")
+            await h.send_text("0")
+            await h.send_text("0")
+            await h.tap("akey:text")
+            calls = await h.send_text(" ".join(f"{i}A" for i in range(1, 11)))
+            dash_msg = next(c for c in calls if isinstance(c, SendMessage))
+            scan_cb = next(
+                btn.callback_data
+                for row in dash_msg.reply_markup.inline_keyboard
+                for btn in row
+                if btn.callback_data and btn.callback_data.startswith("dashboard:scan:")
+            )
+            exam_id = int(scan_cb.split(":")[2])
+
+            await h.tap(f"dashboard:pdf:{exam_id}")
+            async with async_session_factory() as session:
+                exam = await get_exam(session, exam_id=exam_id)
+                tm = exam.template_map_json
+                sections = exam.sections_json
+
+            # Build an ArUco sheet with 9 blank questions (> 8 anomalies -> compact summary)
+            clean = render_synthetic_sheet(
+                exam_id, sections, tm, {"1": "A"}, "Oquvchi 1", defects=[]
+            )
+            ok, buf = cv2.imencode(".jpg", clean)
+            assert ok
+
+            await h.tap(f"dashboard:scan:{exam_id}")
+            calls = await h.send_photo(buf.tobytes())
+            doc1 = next(c for c in calls if isinstance(c, SendDocument))
+            assert "Bo'sh: 2–10 (9 ta)" in doc1.caption
+            assert "1-savol" not in doc1.caption
+            rename_cb = next(
+                btn.callback_data
+                for row in doc1.reply_markup.inline_keyboard
+                for btn in row
+                if btn.callback_data and btn.callback_data.startswith("sub:rename:")
+            )
+            sub_id = int(rename_cb.split(":")[2])
+
+            # Rename via typed text (previously called state.clear() and wiped scan_exam_id)
+            await h.tap(f"sub:rename:{sub_id}")
+            calls = await h.send_text("Birinchi Oquvchi")
+            assert any(
+                isinstance(c, SendDocument) and "Birinchi Oquvchi" in c.caption
+                for c in calls
+            )
+
+            # Send a 2nd photo (external non-ArUco sheet with no QR) right away
+            bmb = np.full((1000, 750, 3), 245, dtype=np.uint8)
+            cv2.rectangle(bmb, (40, 40), (710, 960), (0, 0, 0), 2)
+            ok2, buf2 = cv2.imencode(".jpg", bmb)
+            assert ok2
+            calls2 = await h.send_photo(buf2.tobytes())
+            doc2 = next(c for c in calls2 if isinstance(c, SendDocument))
+            assert "10/10" in doc2.caption
+        finally:
+            settings.OCR_MODE = prev_ocr
+            await h.close()
+            await engine.dispose()
+
+    asyncio.run(_run())
+
+
+def test_download_file_with_retry_recovers_and_reports_timeout(monkeypatch):
+    """_download_file_with_retry retries on TimeoutError and surfaces a clean Uzbek error."""
+    from app.bot.handlers import scan as scan_mod
+
+    async def _no_sleep(_sec: float) -> None:
+        return None
+
+    monkeypatch.setattr(scan_mod.asyncio, "sleep", _no_sleep)
+
+    async def _run():
+        # 1) Transient TimeoutError twice -> succeeds on 3rd attempt
+        attempts = {"n": 0}
+
+        class _FlakyBot:
+            async def download_file(self, file_path: str, timeout: int = 60):
+                attempts["n"] += 1
+                assert timeout == 60
+                if attempts["n"] < 3:
+                    raise TimeoutError("timed out")
+                return io.BytesIO(b"ok-bytes")
+
+        data = await scan_mod._download_file_with_retry(_FlakyBot(), "photos/x.jpg", retries=3)
+        assert data == b"ok-bytes"
+        assert attempts["n"] == 3
+
+        # 2) Persistent TimeoutError across all retries -> clean Uzbek message in handler
+        prev_ocr = settings.OCR_MODE
+        settings.OCR_MODE = "mock"
+        h = BotHarness(user_id=888005, full_name="Timeout Teacher")
+        try:
+            await h.send_text("➕ Yangi imtihon")
+            await h.send_text("Timeout Exam")
+            await h.send_text("T-1")
+            await h.tap("preset:custom")
+            await h.send_text("5")
+            await h.send_text("0")
+            await h.send_text("0")
+            await h.tap("akey:text")
+            await h.send_text("1A 2A 3A 4A 5A")
+
+            async def _always_timeout(file_path: str, **kwargs):
+                raise TimeoutError("simulated timeout")
+
+            h.bot.download_file = AsyncMock(side_effect=_always_timeout)
+            calls = await h.send_photo(b"unused")
+            assert any(
+                isinstance(c, SendMessage)
+                and "Telegramdan rasmni yuklab olishda tarmoq uzildi" in c.text
+                for c in calls
+            )
+        finally:
+            settings.OCR_MODE = prev_ocr
+            await h.close()
+            await engine.dispose()
+
+    asyncio.run(_run())
+
+
+# ---------------------------------------------------------------------------
+# Phase 2: compact result cards, quick fixes, album summary & review queue
+# ---------------------------------------------------------------------------
+
+
+def test_phase2_compact_caption_compression_and_batch_summary():
+    """Anomalies collapse into ranges; batch summary computes average + top-3."""
+    from app.bot.result_format import (
+        build_batch_summary,
+        build_result_caption,
+        compress_ranges,
+    )
+
+    assert compress_ranges(list(range(1, 16)) + [22]) == "1–15, 22 (16 ta)"
+    assert compress_ranges(["36a", "37b", "12"]) == "12, 36a, 37b (3 ta)"
+    assert compress_ranges([]) == ""
+
+    caption = build_result_caption(
+        "Karimov <Alisher>",
+        80.0,
+        100.0,
+        80.0,
+        wrong_questions=["22"],
+        anomalies=[
+            {"question": str(q), "type": "blank"} for q in range(1, 16)
+        ],
+        per_question={"22": {"status": "filled"}},
+    )
+    # HTML must be escaped (strict Telegram parse in other tests).
+    assert "Karimov &lt;Alisher&gt;" in caption
+    assert "⚠️ Bo'sh: 1–15 (15 ta)" in caption
+    assert "❌ Xato: 22 (1 ta)" in caption
+    # No per-question spam.
+    assert "1-savol" not in caption
+    assert len(caption) <= 1024
+
+    perfect = build_result_caption("Ali", 5, 5, 100.0, per_question={})
+    assert perfect.startswith("✅")
+    assert "Barcha javoblar to'g'ri" in perfect
+
+    summary, flagged = build_batch_summary(
+        [
+            {
+                "student_name": "Ali",
+                "score": 8,
+                "total": 10,
+                "percentage": 80.0,
+                "anomalies": [],
+            },
+            {
+                "student_name": "Noma'lum",
+                "score": 3,
+                "total": 10,
+                "percentage": 30.0,
+                "anomalies": [{"question": "2", "type": "blank"}],
+            },
+            {
+                "student_name": "Zilola",
+                "score": 5,
+                "total": 10,
+                "percentage": 50.0,
+                "anomalies": [],
+            },
+        ]
+    )
+    assert flagged == 1
+    assert "Albom yakunlandi" in summary
+    assert "Tekshirildi: <b>3</b>" in summary
+    assert "O'rtacha: <b>53.3%</b>" in summary
+    assert "1. Ali — 8/10 (80%)" in summary
+    assert "Tekshirish kerak: <b>1</b>" in summary
+
+
+def test_phase2_quick_action_keyboards_layout():
+    """New inline keyboards expose 1-tap actions, pagination and confirmations."""
+    from app.bot.keyboards import (
+        batch_summary_keyboard,
+        delete_confirm_keyboard,
+        fix_questions_keyboard,
+        question_actions_keyboard,
+        rename_suggestions_keyboard,
+        review_nav_keyboard,
+        submission_actions_keyboard,
+    )
+
+    def _buttons(markup):
+        return [b for row in markup.inline_keyboard for b in row]
+
+    actions = _buttons(submission_actions_keyboard(7, flagged_count=3))
+    labels = [b.text for b in actions]
+    datas = [b.callback_data for b in actions]
+    assert labels[0] == "✏️ Ism"
+    assert "🛠 Tuzatish (3)" in labels
+    assert "🗑 O'chirish" in labels
+    assert datas[:3] == [
+        "sub:rename:7",
+        "sub:fixmenu:7:0",
+        "sub:delask:7",
+    ]
+
+    rename = _buttons(rename_suggestions_keyboard(7, ["Ali", "Bek", "Cem", "Dil"]))
+    picks = [b for b in rename if b.callback_data.startswith("sub:pickname:")]
+    assert len(picks) == 3  # top-3 only
+    assert any(b.text == "✍️ Qo'lda yozish" for b in rename)
+    assert "sub:manrename:7" in [b.callback_data for b in rename]
+
+    items = [{"q": str(i), "status": "wrong"} for i in range(1, 21)]
+    grid = _buttons(fix_questions_keyboard(7, items, page=0, page_size=8))
+    assert "sub:q:7:1" in [b.callback_data for b in grid]
+    assert "sub:q:7:9" not in [b.callback_data for b in grid]
+    grid_datas = [b.callback_data for b in grid]
+    assert "sub:fixmenu:7:1" in grid_datas
+    assert "1/3" in [b.text for b in grid]
+
+    last = _buttons(fix_questions_keyboard(7, items, page=99, page_size=8))
+    assert "sub:fixmenu:7:1" in [b.callback_data for b in last]
+
+    detail = _buttons(question_actions_keyboard(7, "4", is_correct=False))
+    detail_datas = [b.callback_data for b in detail]
+    assert "sub:toggle:7:4" in detail_datas
+    assert "sub:ans:7:4" in detail_datas
+    assert "sub:fixmenu:7:0" in detail_datas
+
+    confirm = _buttons(delete_confirm_keyboard(7))
+    assert "sub:delok:7" in [b.callback_data for b in confirm]
+
+    batch = _buttons(batch_summary_keyboard(5, 2))
+    assert "review:start:5" in [b.callback_data for b in batch]
+
+    nav = [b.callback_data for b in _buttons(review_nav_keyboard(5, 1, 3, 42))]
+    assert "review:go:5:0" in nav
+    assert "review:go:5:2" in nav
+    assert "sub:fixmenu:42:0" in nav
+
+
+async def _create_exam_with_pdf(
+    h: BotHarness, *, title: str, group: str, count: int, key: str
+) -> tuple[int, dict, list]:
+    """Create a custom closed-question exam and generate its template map."""
+    await h.send_text("➕ Yangi imtihon")
+    await h.send_text(title)
+    await h.send_text(group)
+    await h.tap("preset:custom")
+    await h.send_text(str(count))
+    await h.send_text("0")
+    await h.send_text("0")
+    await h.tap("akey:text")
+    calls = await h.send_text(key)
+    dash_msg = next(c for c in calls if isinstance(c, SendMessage))
+    scan_cb = next(
+        btn.callback_data
+        for row in dash_msg.reply_markup.inline_keyboard
+        for btn in row
+        if btn.callback_data and btn.callback_data.startswith("dashboard:scan:")
+    )
+    exam_id = int(scan_cb.split(":")[2])
+    await h.tap(f"dashboard:pdf:{exam_id}")
+    async with async_session_factory() as session:
+        exam = await get_exam(session, exam_id=exam_id)
+        assert exam is not None
+        return exam_id, exam.template_map_json, exam.sections_json
+
+
+def test_phase2_quick_fix_toggle_typed_answer_and_delete():
+    """🛠 Tuzatish: tap a wrong question, toggle it, type an answer, then delete."""
+
+    async def _run():
+        prev_ocr = settings.OCR_MODE
+        settings.OCR_MODE = "mock"
+        h = BotHarness(user_id=888006, full_name="Fix Teacher")
+        try:
+            exam_id, tm, sections = await _create_exam_with_pdf(
+                h,
+                title="Fix Exam",
+                group="F-1",
+                count=5,
+                key="1A 2A 3A 4A 5A",
+            )
+            filled = {"1": "A", "2": "A", "3": "A", "4": "B", "5": "B"}
+            clean = render_synthetic_sheet(
+                exam_id, sections, tm, filled, "Mock Oquvchi", defects=[]
+            )
+            ok, buf = cv2.imencode(".jpg", clean)
+            assert ok
+
+            await h.tap(f"dashboard:scan:{exam_id}")
+            calls = await h.send_photo(buf.tobytes())
+            doc = next(c for c in calls if isinstance(c, SendDocument))
+            assert "3/5" in doc.caption
+            action_datas = [
+                btn.callback_data
+                for row in doc.reply_markup.inline_keyboard
+                for btn in row
+            ]
+            sub_id = int(
+                next(d for d in action_datas if d.startswith("sub:rename:")).split(":")[2]
+            )
+            assert f"sub:fixmenu:{sub_id}:0" in action_datas
+            assert f"sub:delask:{sub_id}" in action_datas
+
+            # Open the compact question grid: wrong questions come first.
+            calls = await h.tap(f"sub:fixmenu:{sub_id}:0")
+            menu = next(c for c in calls if isinstance(c, EditMessageText))
+            assert "Tuzatish" in menu.text
+            grid_datas = [
+                btn.callback_data
+                for row in menu.reply_markup.inline_keyboard
+                for btn in row
+            ]
+            assert f"sub:q:{sub_id}:4" in grid_datas
+            data = await h.get_data()
+            assert data.get("active_exam_id") == exam_id
+
+            # One question detail: shows the key and the toggle.
+            calls = await h.tap(f"sub:q:{sub_id}:4")
+            detail = next(c for c in calls if isinstance(c, EditMessageText))
+            assert "4-savol" in detail.text
+            assert "A" in detail.text
+            detail_datas = [
+                btn.callback_data
+                for row in detail.reply_markup.inline_keyboard
+                for btn in row
+            ]
+            assert f"sub:toggle:{sub_id}:4" in detail_datas
+
+            # 1-tap ✅: score recalculates (3/5 -> 4/5) and the card refreshes.
+            calls = await h.tap(f"sub:toggle:{sub_id}:4")
+            refreshed = next(c for c in calls if isinstance(c, SendDocument))
+            assert "4/5" in refreshed.caption
+            async with async_session_factory() as session:
+                sub = await get_submission(session, submission_id=sub_id)
+                assert sub is not None
+                assert sub.score == 4.0
+                assert sub.percentage == 80.0
+            data = await h.get_data()
+            assert data.get("active_exam_id") == exam_id
+
+            # Typed answer for the last wrong question -> 5/5.
+            calls = await h.tap(f"sub:ans:{sub_id}:5")
+            assert any(
+                isinstance(c, SendMessage) and "5-savol" in c.text for c in calls
+            )
+            calls = await h.send_text("A")
+            final_doc = next(c for c in calls if isinstance(c, SendDocument))
+            assert "5/5" in final_doc.caption
+            assert await h.get_state() is None
+            data = await h.get_data()
+            assert data.get("active_exam_id") == exam_id
+
+            # Delete requires confirmation, then removes the row.
+            calls = await h.tap(f"sub:delask:{sub_id}")
+            ask = next(c for c in calls if isinstance(c, EditMessageText))
+            assert "o'chirasizmi" in ask.text
+            ask_datas = [
+                btn.callback_data
+                for row in ask.reply_markup.inline_keyboard
+                for btn in row
+            ]
+            assert f"sub:delok:{sub_id}" in ask_datas
+
+            calls = await h.tap(f"sub:delok:{sub_id}")
+            assert any(
+                isinstance(c, EditMessageText) and "o'chirildi" in c.text
+                for c in calls
+            )
+            async with async_session_factory() as session:
+                assert await get_submission(session, submission_id=sub_id) is None
+        finally:
+            settings.OCR_MODE = prev_ocr
+            await h.close()
+            await engine.dispose()
+
+    asyncio.run(_run())
+
+
+def test_phase2_album_progress_summary_and_review_queue(monkeypatch):
+    """Albums show live progress, a batch summary card and a review queue."""
+    from app.bot.handlers import scan as scan_mod
+
+    def _texts(harness: BotHarness) -> list[str]:
+        return [
+            c.text
+            for c in harness.session.calls
+            if isinstance(c, (SendMessage, EditMessageText)) and c.text
+        ]
+
+    async def _run():
+        prev_ocr = settings.OCR_MODE
+        settings.OCR_MODE = "mock"
+        monkeypatch.setattr(scan_mod, "_MEDIA_GROUP_FLUSH_DELAY", 0.01)
+        h = BotHarness(user_id=888007, full_name="Album Teacher")
+        try:
+            exam_id, tm, sections = await _create_exam_with_pdf(
+                h,
+                title="Album Exam",
+                group="A-1",
+                count=5,
+                key="1A 2A 3A 4A 5A",
+            )
+            clean = render_synthetic_sheet(
+                exam_id, sections, tm, {"1": "A"}, "Mock Oquvchi", defects=[]
+            )
+            ok, buf = cv2.imencode(".jpg", clean)
+            assert ok
+
+            await h.tap(f"dashboard:scan:{exam_id}")
+            await h.send_album(buf.tobytes(), count=2)
+            # Wait for the buffered media-group flush + processing.
+            for _ in range(80):
+                await asyncio.sleep(0.05)
+                if any("Albom yakunlandi" in t for t in _texts(h)):
+                    break
+
+            progress = [
+                c.text
+                for c in h.session.calls
+                if isinstance(c, SendMessage)
+                and "Tekshirilmoqda" in (c.text or "")
+            ]
+            assert progress, "album progress message was not sent"
+            assert "0/2" in progress[0]
+
+            # Batch summary card: count, average, top-3 and a review shortcut.
+            summary_call = next(
+                c
+                for c in h.session.calls
+                if isinstance(c, EditMessageText) and "Albom yakunlandi" in c.text
+            )
+            assert "Tekshirildi: <b>2</b>" in summary_call.text
+            assert "O'rtacha:" in summary_call.text
+            assert "Tekshirish kerak: <b>2</b>" in summary_call.text
+            summary_datas = [
+                btn.callback_data
+                for row in summary_call.reply_markup.inline_keyboard
+                for btn in row
+            ]
+            assert f"review:start:{exam_id}" in summary_datas
+
+            # Dashboard exposes the review queue count.
+            calls = await h.tap(f"dashboard:open:{exam_id}")
+            dash = next(c for c in calls if isinstance(c, EditMessageText))
+            dash_datas = [
+                btn.callback_data
+                for row in dash.reply_markup.inline_keyboard
+                for btn in row
+            ]
+            assert f"review:start:{exam_id}" in dash_datas
+
+            # Cycle through flagged submissions.
+            calls = await h.tap(f"review:start:{exam_id}")
+            first = next(c for c in calls if isinstance(c, SendDocument))
+            assert "Tekshirish kerak</b> (1/2)" in first.caption
+            nav_datas = [
+                btn.callback_data
+                for row in first.reply_markup.inline_keyboard
+                for btn in row
+            ]
+            assert f"review:go:{exam_id}:1" in nav_datas
+            sub_id = int(
+                next(d for d in nav_datas if d.startswith("sub:fixmenu:")).split(":")[2]
+            )
+            assert sub_id > 0
+            data = await h.get_data()
+            assert data.get("active_exam_id") == exam_id
+
+            calls = await h.tap(f"review:go:{exam_id}:1")
+            second = next(c for c in calls if isinstance(c, SendDocument))
+            assert "Tekshirish kerak</b> (2/2)" in second.caption
+
+            calls = await h.tap(f"review:done:{exam_id}")
+            assert any(
+                isinstance(c, EditMessageText) and "Tekshiruv yakunlandi" in c.text
+                for c in calls
+            )
+            data = await h.get_data()
+            assert data.get("active_exam_id") == exam_id
+        finally:
+            settings.OCR_MODE = prev_ocr
+            await h.close()
+            await engine.dispose()
+
+    asyncio.run(_run())
+
+
+def test_corrupt_and_dark_photos_do_not_crash_polling():
+    """Phase 4 hardening: corrupt bytes get a friendly hint, dark photos are
+    handled by the fallback pipeline, and the dispatcher stays alive."""
+
+    async def _run():
+        prev_ocr = settings.OCR_MODE
+        settings.OCR_MODE = "mock"
+        h = BotHarness(user_id=888007, full_name="Hardening Teacher")
+        try:
+            exam_id, tm, sections = await _create_exam_with_pdf(
+                h,
+                title="Hardening Exam",
+                group="H-1",
+                count=5,
+                key="1A 2A 3A 4A 5A",
+            )
+            await h.tap(f"dashboard:scan:{exam_id}")
+
+            # 1) Corrupt/non-image bytes -> Uzbek hint, no exception escapes.
+            calls = await h.send_photo(b"this is not a jpeg image at all")
+            assert any(
+                isinstance(c, SendMessage) and "Varaq aniq o'qilmadi" in c.text
+                for c in calls
+            )
+
+            # 2) Very dark photo -> fallback pipeline answers (never raises).
+            dark = np.zeros((900, 700, 3), dtype=np.uint8)
+            ok, buf = cv2.imencode(".jpg", dark)
+            assert ok
+            calls = await h.send_photo(buf.tobytes())
+            assert any(
+                isinstance(c, (SendMessage, SendDocument)) for c in calls
+            )
+
+            # 3) Dispatcher is still alive: a normal synthetic sheet scans fine.
+            clean = render_synthetic_sheet(
+                exam_id, sections, tm, {"1": "A"}, "Mock Oquvchi", defects=[]
+            )
+            ok, buf = cv2.imencode(".jpg", clean)
+            assert ok
+            calls = await h.send_photo(buf.tobytes())
+            assert any(isinstance(c, SendDocument) for c in calls)
         finally:
             settings.OCR_MODE = prev_ocr
             await h.close()

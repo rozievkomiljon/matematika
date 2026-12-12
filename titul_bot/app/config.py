@@ -39,6 +39,17 @@ class Settings(BaseSettings):
     OCR_FALLBACK_API_KEY: str = ""
     OCR_FALLBACK_MODEL: str = ""
 
+    # Per-request Vision OCR timeout (seconds); keeps polling responsive.
+    OCR_TIMEOUT_SECONDS: float = 90.0
+
+    # Database pool tuning (used for PostgreSQL/Neon; ignored for SQLite)
+    DB_POOL_SIZE: int = 5
+    DB_MAX_OVERFLOW: int = 10
+    DB_POOL_RECYCLE_SECONDS: int = 1800
+
+    # Automatic cleanup of annotated JPGs / exports older than N days
+    CLEANUP_MAX_AGE_DAYS: int = 30
+
     # WebApp / Dev
     DEV_MODE: bool = True                       # bypass Telegram initData validation in dev
     WEBAPP_URL: str = ""                        # public HTTPS URL for Mini App (e.g. https://titul.example.com)

@@ -8,6 +8,7 @@ and the service/repository layer).
 from __future__ import annotations
 
 import html
+import io
 import json
 import os
 import re
@@ -30,6 +31,8 @@ from app.bot.keyboards import (
     exam_presets_keyboard,
     answer_key_method_keyboard,
     exam_dashboard_keyboard,
+    exam_analytics_keyboard,
+    regrade_offer_keyboard,
     back_to_exam_keyboard,
     groups_list_keyboard,
     group_detail_keyboard,
@@ -54,6 +57,7 @@ from app.db.repository import (
     delete_group,
     get_exams_by_group,
     get_submissions_by_exam,
+    get_review_queue,
 )
 from app.services.sheet_generator import generate_exam_sheet
 
@@ -478,7 +482,7 @@ async def cb_group_roster(callback: CallbackQuery, state: FSMContext) -> None:
         f"📝 <b>{html.escape(group.name)} — O'quvchilar ro'yxati</b>\n\n"
         f"Hozirgi ro'yxat:\n{preview}\n\n"
         "Yangi ro'yxatni har bir ismni alohida qatorda yuboring yoki "
-        "<code>.txt</code>/<code>.csv</code> fayl tashlang:",
+        "<code>.txt</code>/<code>.csv</code>/<code>.xlsx</code> fayl tashlang:",
         reply_markup=CANCEL_KEYBOARD,
     )
     await callback.answer()
@@ -496,7 +500,13 @@ async def process_group_roster(
     if message.document and bot is not None:
         file_info = await bot.get_file(message.document.file_id)
         file_bytes = await bot.download_file(file_info.file_path)
-        raw_text = file_bytes.read().decode("utf-8", errors="ignore")
+        try:
+            raw_text = _extract_roster_text(
+                message.document.file_name, file_bytes.read()
+            )
+        except ValueError as exc:
+            await message.answer(f"❌ {html.escape(str(exc))}")
+            return
     elif message.text:
         if message.text.strip() == "❌ Bekor qilish":
             await state.clear()
@@ -884,6 +894,7 @@ async def _finalize_exam(
         pass
 
     await state.clear()
+    await state.update_data(active_exam_id=exam_id, scan_exam_id=exam_id)
     await message.answer(
         f"✅ Imtihon yaratildi: <b>{html.escape(data['title'])}</b>\n"
         f"Guruh: {html.escape(data.get('group_name') or '—')}",
@@ -893,10 +904,14 @@ async def _finalize_exam(
 
 @router.callback_query(F.data.startswith("dashboard:open:"))
 async def cb_dashboard_open(callback: CallbackQuery, state: FSMContext) -> None:
-    await state.clear()
     exam_id = int(callback.data.split(":")[2])
+    await state.set_state(None)
+    await state.update_data(active_exam_id=exam_id, scan_exam_id=exam_id)
     async with async_session_factory() as session:
         exam = await get_exam(session, exam_id=exam_id)
+        review_count = (
+            len(await get_review_queue(session, exam_id=exam_id)) if exam else 0
+        )
     if not exam:
         await callback.answer("Imtihon topilmadi.")
         return
@@ -904,7 +919,11 @@ async def cb_dashboard_open(callback: CallbackQuery, state: FSMContext) -> None:
         callback,
         f"📋 Imtihon: <b>{html.escape(exam.title)}</b>\n"
         f"Guruh: {html.escape(exam.group_name or '—')}",
-        reply_markup=exam_dashboard_keyboard(exam_id, webapp_url=settings.WEBAPP_URL),
+        reply_markup=exam_dashboard_keyboard(
+            exam_id,
+            webapp_url=settings.WEBAPP_URL,
+            review_count=review_count,
+        ),
     )
     await callback.answer()
 
@@ -951,7 +970,7 @@ async def cb_dashboard_pdf(callback: CallbackQuery) -> None:
 async def cb_dashboard_scan(callback: CallbackQuery, state: FSMContext) -> None:
     exam_id = int(callback.data.split(":")[2])
     await state.set_state(None)
-    await state.update_data(scan_exam_id=exam_id)
+    await state.update_data(active_exam_id=exam_id, scan_exam_id=exam_id)
     await _safe_edit_or_send(
         callback,
         "📸 O'quvchilarning titul varaqlarini yuboring (bitta yoki guruh/album).",
@@ -960,16 +979,96 @@ async def cb_dashboard_scan(callback: CallbackQuery, state: FSMContext) -> None:
     await callback.answer()
 
 
+_ROSTER_HEADER_WORDS = {
+    "ism",
+    "ism-familiya",
+    "ism familiya",
+    "fio",
+    "f.i.sh",
+    "f.i.o",
+    "familiya",
+    "name",
+    "student",
+    "students",
+    "o'quvchi",
+    "o'quvchilar",
+    "no",
+    "№",
+    "#",
+}
+
+
+def _compact_header(value: str) -> str:
+    normalized = (
+        (value or "")
+        .lower()
+        .replace("‘", "'")
+        .replace("’", "'")
+        .replace("ʻ", "'")
+    )
+    return re.sub(r"[\s.:#№-]+", "", normalized)
+
+
+_ROSTER_HEADER_COMPACT = {_compact_header(word) for word in _ROSTER_HEADER_WORDS}
+
+
+def _is_roster_header(value: str) -> bool:
+    return _compact_header(value) in _ROSTER_HEADER_COMPACT
+
+
 def _parse_roster_text(text: str) -> list[str]:
-    """Parse pasted/uploaded student roster (newline/comma/semicolon separated)."""
+    """Parse pasted/uploaded student roster (newline/comma/semicolon separated).
+
+    Leading list numbers (``1.``, ``2)``) and common header rows
+    (``Ism-familiya``, ``FIO``, ``№``) are ignored.
+    """
     names: list[str] = []
     seen: set[str] = set()
-    for chunk in re.split(r"[\r\n,;]+", text):
+    for chunk in re.split(r"[\r\n,;]+", text or ""):
         cleaned = re.sub(r"^\s*\d+[\.\)\-:\s]+", "", chunk).strip()
-        if cleaned and cleaned.lower() not in seen:
-            seen.add(cleaned.lower())
-            names.append(cleaned)
+        if not cleaned:
+            continue
+        if _is_roster_header(cleaned):
+            continue
+        if re.fullmatch(r"[\d\s.,/+\-]+", cleaned):
+            continue
+        if cleaned.lower() in seen:
+            continue
+        seen.add(cleaned.lower())
+        names.append(cleaned)
     return names
+
+
+def _roster_from_xlsx_bytes(raw: bytes) -> str:
+    """Extract roster rows from a ``.xlsx``/``.xlsm`` workbook as plain text."""
+    from openpyxl import load_workbook
+
+    wb = load_workbook(io.BytesIO(raw), read_only=True, data_only=True)
+    lines: list[str] = []
+    try:
+        for sheet in wb.worksheets:
+            for row in sheet.iter_rows(values_only=True):
+                cells = [
+                    str(cell).strip()
+                    for cell in row
+                    if cell is not None and str(cell).strip()
+                ]
+                if cells:
+                    lines.append(" ".join(cells))
+    finally:
+        wb.close()
+    return "\n".join(lines)
+
+
+def _extract_roster_text(filename: str | None, raw: bytes) -> str:
+    """Decode a roster document: real ``.xlsx`` workbooks or plain text/CSV."""
+    name = (filename or "").lower()
+    if name.endswith((".xlsx", ".xlsm")):
+        try:
+            return _roster_from_xlsx_bytes(raw)
+        except Exception as exc:  # noqa: BLE001 - corrupt workbook
+            raise ValueError(f"Excel faylni o'qib bo'lmadi: {exc}") from exc
+    return raw.decode("utf-8", errors="ignore")
 
 
 @router.callback_query(F.data.startswith("dashboard:roster:"))
@@ -988,7 +1087,7 @@ async def cb_dashboard_roster(callback: CallbackQuery, state: FSMContext) -> Non
         callback,
         f"👥 <b>O'quvchilar ro'yxati</b> (hozir: {current_count} ta)\n\n"
         "O'quvchilar ism-familiyalarini har birini yangi qatorda yuboring "
-        "yoki <code>.txt</code>/<code>.csv</code> fayl tashlang.\n"
+        "yoki <code>.txt</code>/<code>.csv</code>/<code>.xlsx</code> fayl tashlang.\n"
         "Masalan:\n<i>Karimov Alisher\nValiyev Bobur</i>",
         reply_markup=back_to_exam_keyboard(exam_id),
     )
@@ -1009,7 +1108,13 @@ async def process_roster_input(message: Message, state: FSMContext, bot: Any = N
     if message.document and bot is not None:
         file_info = await bot.get_file(message.document.file_id)
         file_bytes = await bot.download_file(file_info.file_path)
-        raw_text = file_bytes.read().decode("utf-8", errors="ignore")
+        try:
+            raw_text = _extract_roster_text(
+                message.document.file_name, file_bytes.read()
+            )
+        except ValueError as exc:
+            await message.answer(f"❌ {html.escape(str(exc))}")
+            return
     elif message.text:
         if message.text.strip() == "❌ Bekor qilish":
             await state.clear()
@@ -1031,15 +1136,25 @@ async def process_roster_input(message: Message, state: FSMContext, bot: Any = N
             await message.answer("❌ Imtihon topilmadi.", reply_markup=MAIN_MENU_KEYBOARD)
             return
         exam.roster_json = roster
+        group_synced = False
+        if exam.group_id:
+            group = await update_group_roster(
+                session, group_id=exam.group_id, roster=roster
+            )
+            group_synced = group is not None
         await session.commit()
         title = exam.title
         group_name = exam.group_name
 
     await state.clear()
+    await state.update_data(active_exam_id=int(exam_id), scan_exam_id=int(exam_id))
+    synced_line = (
+        "\n👥 Guruh ro'yxati ham yangilandi." if group_synced else ""
+    )
     await message.answer(
         f"✅ Ro'yxat saqlandi: <b>{len(roster)}</b> ta o'quvchi.\n"
         f"📋 Imtihon: {html.escape(title)}\n"
-        f"Guruh: {html.escape(group_name or '—')}",
+        f"Guruh: {html.escape(group_name or '—')}{synced_line}",
         reply_markup=exam_dashboard_keyboard(int(exam_id), webapp_url=settings.WEBAPP_URL),
     )
 
@@ -1094,7 +1209,7 @@ async def cb_dashboard_editkey(callback: CallbackQuery, state: FSMContext) -> No
         await callback.message.answer(
             "🔑 Yangi javob kalitini matn ko'rinishida yuboring.\n"
             "Masalan: <i>1A 2B 3C ... 36a: 1/2</i>\n"
-            "Saqlangach barcha skanerlangan varaqlar avtomatik qayta tekshiriladi.",
+            "Saqlangach qayta hisoblashni 1-tap bilan boshlashingiz mumkin.",
             reply_markup=CANCEL_KEYBOARD,
         )
     await callback.answer()
@@ -1123,21 +1238,85 @@ async def process_new_answer_key(message: Message, state: FSMContext) -> None:
             await state.clear()
             await message.answer("❌ Imtihon topilmadi.", reply_markup=MAIN_MENU_KEYBOARD)
             return
-        updated_subs = await regrade_exam_submissions(
-            session, exam_id=exam_id, new_answer_key=new_key
-        )
+        exam.answer_key_json = new_key
+        submissions = await get_submissions_by_exam(session, exam_id=exam_id)
         await session.commit()
         title = exam.title
         group_name = exam.group_name
+        submission_count = len(submissions)
 
-    await state.clear()
-    await message.answer(
-        f"✅ Kalit yangilandi! <b>{len(updated_subs)}</b> ta skanerlangan varaq "
-        "qayta tekshirildi va qayta nomlandi.\n\n"
-        f"📋 Imtihon: {html.escape(title)}\n"
-        f"Guruh: {html.escape(group_name or '—')}",
-        reply_markup=exam_dashboard_keyboard(exam_id, webapp_url=settings.WEBAPP_URL),
+    await state.set_state(None)
+    await state.update_data(active_exam_id=exam_id, scan_exam_id=exam_id)
+    hint = (
+        f"\n\n🔄 Yangi kalit bo'yicha {submission_count} ta varaqni qayta "
+        "hisoblash mumkin."
+        if submission_count
+        else "\n\nHali skanerlangan varaq yo'q."
     )
+    await message.answer(
+        f"✅ Kalit saqlandi: <b>{html.escape(title)}</b>\n"
+        f"Guruh: {html.escape(group_name or '—')}{hint}",
+        reply_markup=regrade_offer_keyboard(exam_id, submission_count),
+    )
+
+
+@router.callback_query(F.data.startswith("regrade:run:"))
+async def cb_regrade_run(callback: CallbackQuery, state: FSMContext) -> None:
+    """Optional 1-tap bulk re-grade after the answer key changed."""
+    exam_id = int(callback.data.split(":")[2])
+    await state.set_state(None)
+    await state.update_data(active_exam_id=exam_id, scan_exam_id=exam_id)
+
+    async with async_session_factory() as session:
+        exam = await get_exam(session, exam_id=exam_id)
+        if not exam:
+            await callback.answer("❌ Imtihon topilmadi.")
+            return
+        updated_subs = await regrade_exam_submissions(
+            session,
+            exam_id=exam_id,
+            new_answer_key=exam.answer_key_json or {},
+        )
+        await session.commit()
+        refreshed = await get_submissions_by_exam(session, exam_id=exam_id)
+        title = exam.title
+
+    from app.services.export_service import format_regrade_summary
+
+    text = format_regrade_summary(exam, refreshed, len(updated_subs))
+    await _safe_edit_or_send(
+        callback,
+        text,
+        reply_markup=exam_dashboard_keyboard(
+            exam_id, webapp_url=settings.WEBAPP_URL
+        ),
+    )
+    await callback.answer(f"✅ {title}: qayta hisoblandi")
+
+
+@router.callback_query(F.data.startswith("dashboard:analytics:"))
+async def cb_dashboard_analytics(callback: CallbackQuery, state: FSMContext) -> None:
+    """Show class statistics + question-level item analysis for one exam."""
+    exam_id = int(callback.data.split(":")[2])
+    await state.set_state(None)
+    await state.update_data(active_exam_id=exam_id, scan_exam_id=exam_id)
+
+    async with async_session_factory() as session:
+        exam = await get_exam(session, exam_id=exam_id)
+        submissions = await get_submissions_by_exam(session, exam_id=exam_id)
+
+    if not exam:
+        await callback.answer("❌ Imtihon topilmadi.")
+        return
+
+    from app.services.export_service import format_exam_analytics
+
+    await _safe_edit_or_send(
+        callback,
+        format_exam_analytics(exam, submissions),
+        reply_markup=exam_analytics_keyboard(exam_id),
+    )
+    await callback.answer()
 
 
 async def get_exam_submissions(session: Any, exam_id: int) -> list[Any]:

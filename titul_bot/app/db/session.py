@@ -1,6 +1,17 @@
-"""Async SQLAlchemy engine, session factory and declarative base."""
+"""Async SQLAlchemy engine, session factory and declarative base.
+
+The default URL is SQLite for local development. Switching to PostgreSQL/Neon
+only requires a DSN such as::
+
+    DATABASE_URL=postgresql+asyncpg://USER:PASSWORD@HOST/DB?ssl=require
+
+``asyncpg`` must be installed (see ``requirements.txt``). Pool sizes,
+overflow and recycling are configurable via ``DB_*`` settings and are ignored
+for SQLite.
+"""
 
 import os
+from typing import Any
 
 from sqlalchemy import text
 from sqlalchemy.engine import make_url
@@ -18,7 +29,27 @@ class Base(DeclarativeBase):
     """Declarative base for all ORM models."""
 
 
-engine = create_async_engine(settings.DATABASE_URL, echo=False, pool_pre_ping=True)
+def _engine_kwargs(database_url: str | None = None) -> dict[str, Any]:
+    """Build dialect-aware ``create_async_engine`` options.
+
+    SQLite gets a busy timeout so concurrent scans tolerate short write locks;
+    PostgreSQL/Neon gets a small pool, ``pool_pre_ping`` and ``pool_recycle`` so
+    idle connections are refreshed before Neon drops them.
+    """
+    url = make_url(database_url or settings.DATABASE_URL)
+    kwargs: dict[str, Any] = {"echo": False, "pool_pre_ping": True}
+    if url.drivername.startswith("sqlite"):
+        kwargs["connect_args"] = {"timeout": 30}
+    else:
+        kwargs.update(
+            pool_size=settings.DB_POOL_SIZE,
+            max_overflow=settings.DB_MAX_OVERFLOW,
+            pool_recycle=settings.DB_POOL_RECYCLE_SECONDS,
+        )
+    return kwargs
+
+
+engine = create_async_engine(settings.DATABASE_URL, **_engine_kwargs())
 
 async_session_factory = async_sessionmaker(
     engine,
