@@ -26,7 +26,9 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+from app.db.models import parse_variant_label
 from app.db.repository import _build_renamed_filename
+from app.services.math_grader import is_equivalent
 from app.services.sheet_generator import (
     H_PX,
     MARKER_CENTERS,
@@ -97,11 +99,38 @@ def _detect_markers_opencv(gray: np.ndarray) -> dict[int, dict]:
         return found
     for marker_id, corner in zip(ids.flatten(), corners):
         pts = corner.reshape(4, 2).astype(np.float32)
+        sides = [
+            float(np.linalg.norm(pts[i] - pts[(i + 1) % 4]))
+            for i in range(4)
+        ]
+        min_s, max_s = min(sides), max(sides)
+        if min_s < 12.0 or (min_s > 0 and max_s / min_s > 2.0):
+            continue
         found[int(marker_id)] = {
             "center": (float(pts[:, 0].mean()), float(pts[:, 1].mean())),
             "corners": pts,
         }
     return found
+
+
+def _has_valid_aruco_corner_spread(
+    detected: dict[int, dict], shape: tuple[int, ...]
+) -> bool:
+    """Ensure >= 3 decoded IDs in ``{0,1,2,3}`` actually sit at sheet corners (not clustered noise)."""
+    required = (0, 1, 2, 3)
+    valid_ids = [mid for mid in required if mid in detected]
+    if len(valid_ids) < 3:
+        return False
+    h, w = int(shape[0]), int(shape[1])
+    min_dim = float(min(h, w))
+    min_dist = min_dim * 0.25
+    for i in range(len(valid_ids)):
+        for j in range(i + 1, len(valid_ids)):
+            ax, ay = detected[valid_ids[i]]["center"]
+            bx, by = detected[valid_ids[j]]["center"]
+            if math.hypot(bx - ax, by - ay) < min_dist:
+                return False
+    return True
 
 
 def _canonical_marker_corners(marker_id: int) -> np.ndarray:
@@ -266,9 +295,9 @@ def _detect_marker_centers(
     """
     detected = pre_detected if pre_detected is not None else _detect_markers_opencv(gray)
     required = {0, 1, 2, 3}
-    genuine_ids = required.intersection(detected.keys())
-    if len(genuine_ids) < 3:
+    if not _has_valid_aruco_corner_spread(detected, gray.shape):
         return {}
+    genuine_ids = required.intersection(detected.keys())
 
     centers: dict[int, tuple[float, float]] = {
         mid: detected[mid]["center"] for mid in genuine_ids
@@ -293,6 +322,122 @@ def _detect_marker_centers(
     return centers
 
 
+def _detect_aruco_rotation_deg(detected: dict[int, dict]) -> int:
+    """Infer CW rotation needed (0, 90, 180, 270) to make detected ArUco IDs upright.
+
+    Uses relative marker vectors compared against canonical ``MARKER_CENTERS``;
+    reliable whenever at least 2 of the 4 corner IDs ``{0, 1, 2, 3}`` decode.
+    """
+    valid_ids = sorted(mid for mid in (0, 1, 2, 3) if mid in detected)
+    if len(valid_ids) < 2:
+        return 0
+
+    def _rot_vec(dx: float, dy: float, cw_deg: int) -> tuple[float, float]:
+        # Rotating an image CW by cw_deg maps (dx, dy) in screen coords (x right, y down):
+        if cw_deg == 0:
+            return dx, dy
+        if cw_deg == 90:
+            return -dy, dx
+        if cw_deg == 180:
+            return -dx, -dy
+        return dy, -dx  # 270 CW == 90 CCW
+
+    best_deg = 0
+    best_score = -1e9
+    for cand_deg in (0, 90, 180, 270):
+        score = 0.0
+        for i in range(len(valid_ids)):
+            for j in range(i + 1, len(valid_ids)):
+                a, b = valid_ids[i], valid_ids[j]
+                ax, ay = detected[a]["center"]
+                bx, by = detected[b]["center"]
+                odx, ody = _rot_vec(bx - ax, by - ay, cand_deg)
+                onorm = math.hypot(odx, ody)
+                cax, cay = MARKER_CENTERS[a]
+                cbx, cby = MARKER_CENTERS[b]
+                cdx, cdy = cbx - cax, cby - cay
+                cnorm = math.hypot(cdx, cdy)
+                if onorm > 1e-3 and cnorm > 1e-3:
+                    score += (odx * cdx + ody * cdy) / (onorm * cnorm)
+        if score > best_score:
+            best_score = score
+            best_deg = cand_deg
+    return best_deg
+
+
+def _rotate_image_cw(image_bgr: np.ndarray, cw_deg: int) -> np.ndarray:
+    if cw_deg == 90:
+        return cv2.rotate(image_bgr, cv2.ROTATE_90_CLOCKWISE)
+    if cw_deg == 180:
+        return cv2.rotate(image_bgr, cv2.ROTATE_180)
+    if cw_deg == 270:
+        return cv2.rotate(image_bgr, cv2.ROTATE_90_COUNTERCLOCKWISE)
+    return image_bgr
+
+
+def _detect_external_upside_down(image_bgr: np.ndarray) -> bool:
+    """Conservative heuristic to detect 180-degree upside-down external/BMB sheets.
+
+    Looks for a wide horizontal header/name box (width >= 35% of page, height
+    1.5%..10% of page, aspect >= 4) positioned exclusively in the bottom 28%
+    of the page while absent from the top 28%. Never flips ambiguous or upright
+    sheets.
+    """
+    h, w = image_bgr.shape[:2]
+    if h < 200 or w < 150:
+        return False
+    gray = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2GRAY)
+    norm = normalize_illumination(gray)
+    _, thresh = cv2.threshold(norm, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
+    contours, _ = cv2.findContours(thresh, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+
+    top_wide_boxes = 0
+    bottom_wide_boxes = 0
+    for cnt in contours:
+        x, y, bw, bh = cv2.boundingRect(cnt)
+        if bw < w * 0.35 or bh < h * 0.015 or bh > h * 0.12:
+            continue
+        if bw / float(max(bh, 1)) < 4.0:
+            continue
+        cy = y + bh / 2.0
+        if cy < h * 0.28:
+            top_wide_boxes += 1
+        elif cy > h * 0.72:
+            bottom_wide_boxes += 1
+
+    return bottom_wide_boxes > 0 and top_wide_boxes == 0
+
+
+def detect_and_fix_orientation(
+    image_bgr: np.ndarray,
+    *,
+    allow_external_heuristic: bool = True,
+) -> tuple[np.ndarray, int]:
+    """Detect rotated/upside-down scans and return ``(upright_bgr, cw_deg_applied)``.
+
+    1. When 2+ ArUco corner markers decode, uses exact marker-ID geometry
+       (supports 90/180/270 degree rotations).
+    2. Otherwise, when ``allow_external_heuristic=True``, checks the external
+       header-box position heuristic for 180-degree upside-down sheets.
+    """
+    if image_bgr is None or image_bgr.size == 0:
+        return image_bgr, 0
+
+    gray = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2GRAY)
+    detected = _detect_markers_opencv(gray)
+    valid = {mid: detected[mid] for mid in (0, 1, 2, 3) if mid in detected}
+    if len(valid) >= 2:
+        rot_deg = _detect_aruco_rotation_deg(valid)
+        if rot_deg != 0:
+            return _rotate_image_cw(image_bgr, rot_deg), rot_deg
+        return image_bgr, 0
+
+    if allow_external_heuristic and _detect_external_upside_down(image_bgr):
+        return cv2.rotate(image_bgr, cv2.ROTATE_180), 180
+
+    return image_bgr, 0
+
+
 def is_aruco_sheet_present(image_bgr: np.ndarray) -> bool:
     """Return True if at least 3 of 4 ArUco markers decode genuinely and all 4 locate."""
     if image_bgr is None or image_bgr.size == 0:
@@ -300,7 +445,7 @@ def is_aruco_sheet_present(image_bgr: np.ndarray) -> bool:
     gray = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2GRAY)
     detected = _detect_markers_opencv(gray)
     required = {0, 1, 2, 3}
-    if len(required.intersection(detected.keys())) < 3:
+    if not _has_valid_aruco_corner_spread(detected, gray.shape):
         return False
     if required.issubset(detected.keys()):
         return True
@@ -323,6 +468,7 @@ def warp_document_fallback(image_bgr: np.ndarray) -> np.ndarray:
             "Rasm bo'sh yoki o'qib olinmadi. Iltimos, to'g'ri fayl yuboring."
         )
 
+    image_bgr, _ = detect_and_fix_orientation(image_bgr, allow_external_heuristic=True)
     h, w = image_bgr.shape[:2]
     img_area = float(h * w)
     gray = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2GRAY)
@@ -408,10 +554,17 @@ def warp_sheet(image_bgr: np.ndarray) -> np.ndarray:
             "Rasm bo'sh yoki o'qib olinmadi. Iltimos, to'g'ri fayl yuboring."
         )
 
+    # Auto-orient 90/180/270-degree rotated ArUco sheets before marker recovery.
+    image_bgr, _ = detect_and_fix_orientation(image_bgr, allow_external_heuristic=False)
     gray = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2GRAY)
     detected = _detect_markers_opencv(gray)
 
     required = {0, 1, 2, 3}
+    if not _has_valid_aruco_corner_spread(detected, gray.shape):
+        raise SheetDetectionError(
+            "Titul varaqning 4 ta burchak belgisi (ArUco) to'liq ko'rinmadi. "
+            "Varaqni tekis qo'yib, burchaklar kesilmasin holda qayta rasmga oling."
+        )
     if not required.issubset(detected.keys()):
         # Require at least 3 genuinely decoded ArUco IDs before attempting recovery.
         centers = _detect_marker_centers(gray, pre_detected=detected)
@@ -447,25 +600,38 @@ def warp_sheet(image_bgr: np.ndarray) -> np.ndarray:
 
 
 def normalize_illumination(gray: np.ndarray) -> np.ndarray:
-    """Remove uneven phone-shadow / lighting gradients.
+    """Remove uneven phone shadows and enhance contrast on dim/grey scans.
 
-    Estimates a smooth background with morphological closing + Gaussian blur,
-    then divides the original by the background so that shadows do not create
-    false dark marks inside bubbles.
+    1. Estimates the smooth illumination background via morphological closing
+       + Gaussian blur and flattens paper luminance to canonical bright white
+       (242), eliminating dim-photo darkness and vignette shadows.
+    2. Applies local CLAHE only to pixels darker than the flattened paper
+       background (``< 220``) using ``min(flat, clahe)`` so pencil/pen marks
+       gain crisp contrast without amplifying noise in blank bubbles.
     """
     if gray.ndim == 3:
         gray = cv2.cvtColor(gray, cv2.COLOR_BGR2GRAY)
+
+    if gray.size == 0 or float(gray.std()) < 1.5 or float(gray.max()) < 10.0:
+        return gray.copy()
 
     # Morphological closing captures the slow-varying illumination background.
     kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (45, 45))
     background = cv2.morphologyEx(gray, cv2.MORPH_CLOSE, kernel)
     background = cv2.GaussianBlur(background, (0, 0), 15)
+    bg_safe = np.maximum(background, 1)
 
-    # Division normalization: normalized = gray / background * mean(background).
-    mean_bg = float(background.mean())
-    norm = cv2.divide(gray, background, scale=mean_bg)
-    norm = np.clip(norm, 0, 255).astype(np.uint8)
-    return norm
+    # Adaptive illumination flattening to canonical bright paper (~242).
+    flat = cv2.divide(gray, bg_safe, scale=242.0)
+    flat = np.clip(flat, 0, 255).astype(np.uint8)
+
+    # Local contrast boost (CLAHE) applied strictly to non-white ink strokes
+    # so grey office scans and light pencil marks drop cleanly below threshold
+    # while blank paper stays noise-free.
+    clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
+    clahe_img = clahe.apply(flat)
+    enhanced = np.where(flat < 220, np.minimum(flat, clahe_img), flat)
+    return enhanced.astype(np.uint8)
 
 
 # ---------------------------------------------------------------------------
@@ -474,7 +640,7 @@ def normalize_illumination(gray: np.ndarray) -> np.ndarray:
 
 
 def decode_qr(warped_bgr: np.ndarray) -> dict | None:
-    """Decode the QR code carrying ``{"exam_id": int, "v": int}``.
+    """Decode the QR code carrying ``{"exam_id": int, "v": int, "variant"?: str}``.
 
     Scans the header region first, falls back to the full image.  The warped
     sheet can carry a residual illumination gradient and slight resampling
@@ -494,7 +660,7 @@ def decode_qr(warped_bgr: np.ndarray) -> dict | None:
 
     regions = []
     # Header top region where the generator prints the QR code (top-center).
-    regions.append(gray[int(h * 0.03) : int(h * 0.22), int(w * 0.30) : int(w * 0.70)])
+    regions.append(gray[int(h * 0.02) : int(h * 0.24), int(w * 0.30) : int(w * 0.70)])
     regions.append(gray)  # full-image fallback
 
     for region in regions:
@@ -516,7 +682,14 @@ def decode_qr(warped_bgr: np.ndarray) -> dict | None:
                 except json.JSONDecodeError:
                     continue
                 if isinstance(payload, dict) and "exam_id" in payload:
-                    return {"exam_id": int(payload["exam_id"]), "v": int(payload.get("v", 1))}
+                    decoded: dict = {
+                        "exam_id": int(payload["exam_id"]),
+                        "v": int(payload.get("v", 1)),
+                    }
+                    parsed_var = parse_variant_label(payload.get("variant"))
+                    if parsed_var is not None:
+                        decoded["variant"] = parsed_var
+                    return decoded
     return None
 
 
@@ -525,17 +698,289 @@ def decode_qr(warped_bgr: np.ndarray) -> dict | None:
 # ---------------------------------------------------------------------------
 
 
+def _bubble_contrast_metrics(
+    gray_norm: np.ndarray, cx: int, cy: int, r: int
+) -> tuple[float, float, float]:
+    """Compute ``(hard_fill, soft_cov, mean_drop)`` inside a bubble with local bg subtraction.
+
+    * ``hard_fill`` — classic fraction of dark pixels (``< 120``) inside inner core.
+    * ``soft_cov``  — fraction of inner-core pixels at least 26 gray levels darker
+      than the local surrounding paper ring (captures light pen/pencil ink).
+    * ``mean_drop`` — normalized mean intensity drop relative to local paper ring.
+    """
+    if r <= 0 or gray_norm.size == 0:
+        return 0.0, 0.0, 0.0
+    h, w = gray_norm.shape[:2]
+    pad = r + 8
+    x1, y1 = max(0, cx - pad), max(0, cy - pad)
+    x2, y2 = min(w, cx + pad + 1), min(h, cy + pad + 1)
+    if x2 <= x1 or y2 <= y1:
+        return 0.0, 0.0, 0.0
+
+    roi = gray_norm[y1:y2, x1:x2]
+    yy, xx = np.ogrid[y1:y2, x1:x2]
+    dist2 = (xx - cx) ** 2 + (yy - cy) ** 2
+
+    core_r = max(1, int(r * CORE_RADIUS_RATIO))
+    core_vals = roi[dist2 <= core_r * core_r]
+    if core_vals.size == 0:
+        return 0.0, 0.0, 0.0
+
+    hard_fill = float((core_vals < 120).mean())
+
+    ring_inner = (r + 2) ** 2
+    ring_outer = (r + 7) ** 2
+    ring_vals = roi[(dist2 >= ring_inner) & (dist2 <= ring_outer)]
+    local_bg = float(np.percentile(ring_vals, 85)) if ring_vals.size >= 8 else 242.0
+    local_bg = max(local_bg, 120.0)
+
+    core_f = core_vals.astype(np.float32)
+    soft_cov = float(((local_bg - core_f) >= 26.0).mean())
+    mean_drop = max(0.0, (local_bg - float(core_f.mean())) / local_bg)
+    return hard_fill, soft_cov, mean_drop
+
+
 def _fill_ratio(gray_norm: np.ndarray, cx: int, cy: int, r: int) -> float:
     """Fraction of dark pixels inside the bubble's inner core (radius * 0.72)."""
-    if r <= 0:
-        return 0.0
-    core_r = max(1, int(r * CORE_RADIUS_RATIO))
-    mask = np.zeros(gray_norm.shape, dtype=np.uint8)
-    cv2.circle(mask, (cx, cy), core_r, 255, -1)
-    core = cv2.bitwise_and(gray_norm, gray_norm, mask=mask)
-    dark = int((core[mask == 255] < 120).sum())
-    total = int((mask == 255).sum())
-    return dark / total if total else 0.0
+    hard_fill, _, _ = _bubble_contrast_metrics(gray_norm, cx, cy, r)
+    return hard_fill
+
+
+def detect_variant_bubbles(
+    warped_bgr: np.ndarray, template_map: dict | None
+) -> str | None:
+    """Lock 1 (OMR complement): read optional variant bubbles if present in ``template_map``."""
+    vbubbles = (template_map or {}).get("variant_bubbles") or {}
+    if not isinstance(vbubbles, dict) or not vbubbles:
+        return None
+    gray = cv2.cvtColor(warped_bgr, cv2.COLOR_BGR2GRAY)
+    norm = normalize_illumination(gray)
+    scores: dict[str, float] = {}
+    for var_key, coords in vbubbles.items():
+        parsed = parse_variant_label(var_key)
+        if parsed is None or not isinstance(coords, (list, tuple)) or len(coords) < 3:
+            continue
+        cx = int(_denorm_x(float(coords[0])))
+        cy = int(_denorm_y(float(coords[1])))
+        r = max(1, int(float(coords[2]) * W_PX))
+        hard_fill, soft_cov, mean_drop = _bubble_contrast_metrics(norm, cx, cy, r)
+        scores[parsed] = max(hard_fill, soft_cov * 0.85 if mean_drop >= 0.14 else 0.0)
+    if not scores:
+        return None
+    ranked = sorted(scores.items(), key=lambda kv: kv[1], reverse=True)
+    best_v, best_score = ranked[0]
+    second_score = ranked[1][1] if len(ranked) > 1 else 0.0
+    if best_score >= 0.42 and (best_score - second_score) >= 0.15:
+        return best_v
+    return None
+
+
+def _extract_closed_key_map(answer_key: dict | None) -> dict[str, str]:
+    """Return ``{q_str: UPPER_OPTION}`` for closed MCQ items in ``answer_key``."""
+    ak = answer_key or {}
+    if not isinstance(ak, dict):
+        return {}
+    if "closed" in ak or "open" in ak:
+        raw = ak.get("closed") or {}
+        return {
+            str(q).strip(): str(v).strip().upper()
+            for q, v in raw.items()
+            if str(v).strip()
+        }
+    out: dict[str, str] = {}
+    for k, v in ak.items():
+        ks, vs = str(k).strip(), str(v).strip()
+        if re.match(r"^\d+$", ks) and re.match(r"^[A-Fa-f]$", vs, re.IGNORECASE):
+            out[ks] = vs.upper()
+    return out
+
+
+def _extract_open_key_map(answer_key: dict | None) -> dict[str, str]:
+    """Return ``{label_str: expected_str}`` for open-ended items in ``answer_key``."""
+    ak = answer_key or {}
+    if not isinstance(ak, dict):
+        return {}
+    if "closed" in ak or "open" in ak:
+        raw = ak.get("open") or {}
+        return {
+            str(q).strip(): str(v).strip()
+            for q, v in raw.items()
+            if str(v).strip()
+        }
+    out: dict[str, str] = {}
+    for k, v in ak.items():
+        ks, vs = str(k).strip(), str(v).strip()
+        if not (re.match(r"^\d+$", ks) and re.match(r"^[A-Fa-f]$", vs, re.IGNORECASE)):
+            if vs:
+                out[ks] = vs
+    return out
+
+
+def cross_check_variant_scores(
+    closed_result: dict,
+    variants_map: dict[str, dict] | None,
+    *,
+    open_result: dict | None = None,
+    detected_variant: str | None = None,
+    detected_source: str = "none",
+    detection_confidence: float = 1.0,
+) -> dict:
+    """Lock 3 — Cross-Variant Auto-Check & Auto-Mismatch Guard.
+
+    Evaluates both closed-MCQ answers and (when provided) open-ended answers
+    (via ``math_grader.is_equivalent``) against every configured variant in
+    ``variants_map``:
+      * If ``detected_variant`` is undetected, automatically selects the best
+        variant when it leads the runner-up by ``>= 4`` correct answers OR
+        ``>= 20%`` (``variant_source="auto_matched"``).
+      * If ``detected_variant`` WAS detected (e.g. V1), but another variant
+        scores drastically higher (``detected_pct <= 30%`` and
+        ``other_pct >= detected_pct + 25%``):
+          - auto-switches when detection came from low-confidence OCR
+            (``detected_source != "qr"`` and ``detection_confidence < 0.75``);
+          - otherwise keeps the detected variant and attaches a clear warning
+            ``"⚠️ Ehtimol Variant X (V1: a/N vs V2: b/N)"`` for the review card.
+    """
+    if not isinstance(variants_map, dict) or len(variants_map) < 2:
+        norm_det = parse_variant_label(detected_variant) or "1"
+        return {
+            "selected_variant": norm_det,
+            "variant_source": detected_source if detected_variant else "default",
+            "variant_undetected": False,
+            "mismatch_warning": None,
+            "auto_switched_from": None,
+            "scores": {},
+        }
+
+    answers = (closed_result or {}).get("answers", {}) or {}
+    has_open_input = open_result is not None
+    if isinstance(open_result, dict) and "open_answers" in open_result:
+        open_answers = open_result.get("open_answers") or {}
+    elif isinstance(open_result, dict):
+        open_answers = open_result
+    else:
+        open_answers = {}
+
+    scores: dict[str, dict[str, float | int]] = {}
+    for raw_v, vkey in variants_map.items():
+        vk = parse_variant_label(raw_v)
+        if vk is None:
+            continue
+        closed_key = _extract_closed_key_map(vkey)
+        open_key = _extract_open_key_map(vkey) if has_open_input else {}
+        total = len(closed_key) + len(open_key)
+        correct = 0
+        for q, expected in closed_key.items():
+            entry = answers.get(q)
+            if isinstance(entry, dict):
+                sel = entry.get("selected")
+            else:
+                sel = entry
+            if sel is not None and str(sel).strip().upper() == expected:
+                correct += 1
+        for label, expected in open_key.items():
+            entry = open_answers.get(label)
+            if isinstance(entry, dict):
+                val = entry.get("value")
+            else:
+                val = entry
+            if val is not None and str(val).strip() and is_equivalent(val, expected):
+                correct += 1
+        pct = round((correct / float(total)) * 100.0, 2) if total > 0 else 0.0
+        scores[vk] = {"score": correct, "total": total, "pct": pct}
+
+    if len(scores) < 2 or all(int(s["total"]) == 0 for s in scores.values()):
+        norm_det = parse_variant_label(detected_variant)
+        if norm_det and norm_det in scores:
+            return {
+                "selected_variant": norm_det,
+                "variant_source": detected_source,
+                "variant_undetected": False,
+                "mismatch_warning": None,
+                "auto_switched_from": None,
+                "scores": scores,
+            }
+        default_v = "1" if "1" in scores else sorted(scores, key=int)[0]
+        return {
+            "selected_variant": default_v,
+            "variant_source": "fallback",
+            "variant_undetected": True,
+            "mismatch_warning": None,
+            "auto_switched_from": None,
+            "scores": scores,
+        }
+
+    ranked = sorted(
+        scores.items(),
+        key=lambda kv: (float(kv[1]["pct"]), int(kv[1]["score"]), -int(kv[0])),
+        reverse=True,
+    )
+    best_v, best_stats = ranked[0]
+    runner_v, runner_stats = ranked[1]
+
+    norm_det = parse_variant_label(detected_variant)
+    if norm_det is None or norm_det not in scores:
+        margin_correct = int(best_stats["score"]) - int(runner_stats["score"])
+        margin_pct = float(best_stats["pct"]) - float(runner_stats["pct"])
+        if margin_correct >= 4 or margin_pct >= 20.0:
+            return {
+                "selected_variant": best_v,
+                "variant_source": "auto_matched",
+                "variant_undetected": False,
+                "mismatch_warning": None,
+                "auto_switched_from": None,
+                "scores": scores,
+            }
+        default_v = "1" if "1" in scores else sorted(scores, key=int)[0]
+        return {
+            "selected_variant": default_v,
+            "variant_source": "fallback",
+            "variant_undetected": True,
+            "mismatch_warning": None,
+            "auto_switched_from": None,
+            "scores": scores,
+        }
+
+    # Variant WAS detected: check whether another variant scores drastically higher.
+    det_stats = scores[norm_det]
+    others = [(v, s) for v, s in ranked if v != norm_det]
+    other_v, other_stats = others[0]
+    det_pct = float(det_stats["pct"])
+    other_pct = float(other_stats["pct"])
+
+    drastic_mismatch = det_pct <= 30.0 and other_pct >= (det_pct + 25.0)
+    if drastic_mismatch:
+        if detected_source != "qr" and float(detection_confidence) < 0.75:
+            return {
+                "selected_variant": other_v,
+                "variant_source": "auto_switched",
+                "variant_undetected": False,
+                "mismatch_warning": None,
+                "auto_switched_from": norm_det,
+                "scores": scores,
+            }
+        warning = (
+            f"⚠️ Ehtimol Variant {other_v} "
+            f"(V{norm_det}: {int(det_stats['score'])}/{int(det_stats['total'])} "
+            f"vs V{other_v}: {int(other_stats['score'])}/{int(other_stats['total'])})"
+        )
+        return {
+            "selected_variant": norm_det,
+            "variant_source": detected_source,
+            "variant_undetected": False,
+            "mismatch_warning": warning,
+            "auto_switched_from": None,
+            "scores": scores,
+        }
+
+    return {
+        "selected_variant": norm_det,
+        "variant_source": detected_source,
+        "variant_undetected": False,
+        "mismatch_warning": None,
+        "auto_switched_from": None,
+        "scores": scores,
+    }
 
 
 def classify_closed_questions(
@@ -543,19 +988,11 @@ def classify_closed_questions(
 ) -> dict:
     """Classify every closed (MCQ) bubble from ``template_map``.
 
-    Returns:
-        {
-          "answers": {
-             "1": {"selected": "A"|None, "state": "filled"|"blank"|"double_mark"|"low_confidence",
-                   "confidence": float, "fills": {"A": 0.82, ...}},
-             ...
-          },
-          "anomalies": [
-             {"question": "5", "type": "double_mark", ...},
-             {"question": "7", "type": "low_confidence", ...},
-             {"question": "9", "type": "blank", ...},
-          ]
-        }
+    Uses both absolute dark-pixel fill ratio and **row-relative contrast gap**
+    (local background subtraction per bubble compared against the row's
+    unmarked baseline) so light pen/pencil ink and dim/uneven lighting still
+    grade accurately while preserving ``double_mark`` and partial-dot
+    ``low_confidence`` detection.
     """
     gray = cv2.cvtColor(warped_bgr, cv2.COLOR_BGR2GRAY)
     norm = normalize_illumination(gray)
@@ -565,15 +1002,19 @@ def classify_closed_questions(
 
     closed = template_map.get("closed_questions", {}) or {}
     for q, info in closed.items():
-        stype = info.get("type", "mcq_4")
         bubbles = info.get("bubbles", {}) or {}
 
         fills: dict[str, float] = {}
+        soft_covs: dict[str, float] = {}
+        mean_drops: dict[str, float] = {}
         for opt, (cxn, cyn, rn) in bubbles.items():
             cx = int(_denorm_x(cxn))
             cy = int(_denorm_y(cyn))
             r = max(1, int(rn * W_PX))
-            fills[opt] = _fill_ratio(norm, cx, cy, r)
+            hard_f, soft_c, m_drop = _bubble_contrast_metrics(norm, cx, cy, r)
+            fills[opt] = hard_f
+            soft_covs[opt] = soft_c
+            mean_drops[opt] = m_drop
 
         if not fills:
             answers[q] = {
@@ -585,27 +1026,66 @@ def classify_closed_questions(
             anomalies.append({"question": q, "type": "blank", "fills": {}})
             continue
 
+        # Row-relative contrast calibration (subtract row baseline darkness).
+        row_baseline = min(mean_drops.values())
+        rel_contrast = {
+            opt: max(0.0, mean_drops[opt] - row_baseline) for opt in fills
+        }
+        rel_ranked = sorted(
+            rel_contrast.items(), key=lambda kv: (kv[1], soft_covs[kv[0]]), reverse=True
+        )
+        best_rel_opt, best_rel = rel_ranked[0]
+        second_rel_opt, second_rel = (
+            rel_ranked[1] if len(rel_ranked) > 1 else (None, 0.0)
+        )
+        rel_gap = best_rel - second_rel
+
         ranked = sorted(fills.items(), key=lambda kv: kv[1], reverse=True)
         best_opt, best_fill = ranked[0]
         second_fill = ranked[1][1] if len(ranked) > 1 else 0.0
         gap = best_fill - second_fill
         n_filled = sum(1 for f in fills.values() if f >= DOUBLE_MARK_THRESHOLD)
+        n_soft_filled = sum(
+            1
+            for opt in fills
+            if soft_covs[opt] >= 0.58 and mean_drops[opt] >= 0.14
+        )
+
+        # Row-relative light-ink full-bubble fill:
+        # Full bubble shaded lightly (high soft coverage across core + clear
+        # row-relative contrast gap vs runner-up, while runner-up stays clean).
+        second_soft = soft_covs[second_rel_opt] if second_rel_opt is not None else 0.0
+        second_hard_rel = fills[second_rel_opt] if second_rel_opt is not None else 0.0
+        is_row_relative_fill = (
+            soft_covs[best_rel_opt] >= 0.58
+            and mean_drops[best_rel_opt] >= 0.14
+            and rel_gap >= 0.11
+            and second_soft < 0.35
+            and second_hard_rel < DOUBLE_MARK_THRESHOLD
+        )
 
         state: str
         selected: str | None = None
         confidence = best_fill
 
-        if n_filled >= 2:
+        if n_filled >= 2 or n_soft_filled >= 2:
             state = "double_mark"
             anomalies.append(
                 {"question": q, "type": "double_mark", "fills": fills}
             )
-        elif best_fill < BLANK_THRESHOLD:
-            state = "blank"
-            anomalies.append({"question": q, "type": "blank", "fills": fills})
         elif best_fill >= FILLED_THRESHOLD and gap >= LOW_CONFIDENCE_GAP:
             state = "filled"
             selected = best_opt
+        elif is_row_relative_fill:
+            state = "filled"
+            selected = best_rel_opt
+            confidence = min(
+                0.95,
+                max(best_fill, 0.50 * soft_covs[best_rel_opt] + 1.25 * rel_gap),
+            )
+        elif best_fill < BLANK_THRESHOLD:
+            state = "blank"
+            anomalies.append({"question": q, "type": "blank", "fills": fills})
         elif best_fill < UNCERTAIN_THRESHOLD:
             state = "uncertain"
             selected = best_opt if best_fill >= BLANK_THRESHOLD else None
@@ -780,6 +1260,108 @@ def crop_handwriting_regions(
     return name_png, grid_bytes
 
 
+def crop_header_variant_box(warped_bgr: np.ndarray) -> bytes | None:
+    """Crop only the top-right Variant badge region for low-token Vision OCR fallback."""
+    if warped_bgr is None or warped_bgr.size == 0:
+        return None
+    h, w = warped_bgr.shape[:2]
+    x1 = max(0, int(w * 0.72))
+    x2 = min(w, int(w * 0.94))
+    y1 = max(0, int(h * 0.04))
+    y2 = min(h, int(h * 0.11))
+    if x2 <= x1 or y2 <= y1:
+        return None
+    crop = warped_bgr[y1:y2, x1:x2]
+    ok, buf = cv2.imencode(".jpg", crop, [int(cv2.IMWRITE_JPEG_QUALITY), 90])
+    return buf.tobytes() if ok else None
+
+
+def crop_external_header_variant(image_bgr: np.ndarray) -> bytes | None:
+    """Lock 2: tight top header strip crop for external/BMB Variant field OCR."""
+    if image_bgr is None or image_bgr.size == 0:
+        return None
+    h, w = image_bgr.shape[:2]
+    y2 = max(1, int(h * 0.18))
+    crop = image_bgr[0:y2, 0:w]
+    if crop.size == 0:
+        return None
+    if crop.shape[1] > 1400:
+        scale = 1400.0 / float(crop.shape[1])
+        crop = cv2.resize(
+            crop,
+            (1400, max(1, int(round(crop.shape[0] * scale)))),
+            interpolation=cv2.INTER_AREA,
+        )
+    ok, buf = cv2.imencode(".jpg", crop, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
+    return buf.tobytes() if ok else None
+
+
+def crop_external_bmb_regions(
+    image_bgr: np.ndarray, *, max_edge: int = 1800
+) -> dict[str, bytes]:
+    """Split an external BMB/abiturient sheet into 3 focused high-res regions (4 crops):
+
+    1. ``"header"``    — top 0%..22% (Student Name + Variant)
+    2. ``"mcq_left"``  — middle 20%..62%, left half 0%..54% (closed MCQ bubbles)
+    3. ``"mcq_right"`` — middle 20%..62%, right half 46%..100% (closed MCQ bubbles)
+    4. ``"open"``      — bottom 55%..95% (open-ended 36a–45b handwritten math answers)
+    """
+    if image_bgr is None or image_bgr.size == 0:
+        return {}
+    h, w = image_bgr.shape[:2]
+    if h < 100 or w < 100:
+        return {}
+
+    def _encode(crop: np.ndarray) -> bytes:
+        if crop.size == 0:
+            return b""
+        ch, cw = crop.shape[:2]
+        m = max(ch, cw)
+        if m > max_edge:
+            scale = float(max_edge) / float(m)
+            crop = cv2.resize(
+                crop,
+                (max(1, int(round(cw * scale))), max(1, int(round(ch * scale)))),
+                interpolation=cv2.INTER_AREA,
+            )
+        ok, buf = cv2.imencode(".jpg", crop, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
+        return buf.tobytes() if ok else b""
+
+    specs = {
+        "header": image_bgr[0 : max(1, int(h * 0.22)), 0:w],
+        "mcq_left": image_bgr[
+            int(h * 0.20) : max(int(h * 0.20) + 1, int(h * 0.62)),
+            0 : max(1, int(w * 0.54)),
+        ],
+        "mcq_right": image_bgr[
+            int(h * 0.20) : max(int(h * 0.20) + 1, int(h * 0.62)),
+            int(w * 0.46) : w,
+        ],
+        "open": image_bgr[
+            int(h * 0.55) : max(int(h * 0.55) + 1, int(h * 0.95)),
+            0:w,
+        ],
+    }
+    return {k: _encode(crop) for k, crop in specs.items()}
+
+
+def upscale_and_sharpen_crop(crop_bgr: np.ndarray, scale: int = 2) -> bytes:
+    """Upscale (default 2x cubic) and apply unsharp mask sharpening for second-pass OCR."""
+    if crop_bgr is None or crop_bgr.size == 0:
+        return b""
+    s = max(1, int(scale))
+    h, w = crop_bgr.shape[:2]
+    up = (
+        cv2.resize(crop_bgr, (w * s, h * s), interpolation=cv2.INTER_CUBIC)
+        if s > 1
+        else crop_bgr.copy()
+    )
+    blurred = cv2.GaussianBlur(up, (0, 0), 1.2)
+    sharpened = cv2.addWeighted(up, 1.6, blurred, -0.6, 0)
+    ok, buf = cv2.imencode(".jpg", sharpened, [int(cv2.IMWRITE_JPEG_QUALITY), 95])
+    return buf.tobytes() if ok else b""
+
+
 def crop_uncertain_rows(
     warped_bgr: np.ndarray,
     template_map: dict,
@@ -852,6 +1434,9 @@ def annotate_and_save(
     grading_result: dict,
     student_name: str,
     output_dir: str,
+    *,
+    variant: str | None = None,
+    is_external: bool = False,
 ) -> tuple[str, str]:
     """Draw annotations and save a JPG using the Auto-Rename filename.
 
@@ -898,9 +1483,21 @@ def annotate_and_save(
 
     # ---- Top banner ------------------------------------------------------
     pct_str = f"{percentage:g}"
-    banner_text = f"{student_name} | {score_str}/{total_str} ({pct_str}%)"
+    raw_variant = variant if variant is not None else grading_result.get("variant")
+    variant_str = parse_variant_label(raw_variant)
+    if variant_str:
+        banner_text = (
+            f"{student_name} | Variant: {variant_str} | "
+            f"{score_str}/{total_str} ({pct_str}%)"
+        )
+    else:
+        banner_text = f"{student_name} | {score_str}/{total_str} ({pct_str}%)"
     banner_h = 44
     font_scale = max(0.45, min(0.85, 0.75 * (annotated.shape[1] / float(W_PX))))
+    max_text_w = max(120, annotated.shape[1] - 24)
+    (tw, _), _ = cv2.getTextSize(banner_text, cv2.FONT_HERSHEY_SIMPLEX, font_scale, 2)
+    if tw > max_text_w and tw > 0:
+        font_scale = max(0.38, font_scale * (max_text_w / float(tw)))
     cv2.rectangle(annotated, (0, 0), (annotated.shape[1], banner_h), (30, 30, 30), -1)
     cv2.putText(
         annotated,
@@ -912,12 +1509,12 @@ def annotate_and_save(
         2,
     )
 
-    # ---- Bubble annotations ---------------------------------------------
+    # ---- Bubble annotations (strictly ONLY for genuine ArUco sheets) -----
     # Visual verdict per question:
     #   green  -> marked answer is correct (or unverifiable, no key given)
     #   red    -> marked answer differs from the answer key
     #   amber  -> uncertain / low-confidence / double-marked / blank
-    closed = (template_map or {}).get("closed_questions", {}) or {}
+    closed = {} if is_external else ((template_map or {}).get("closed_questions", {}) or {})
     for q, info in closed.items():
         stype = info.get("type", "mcq_4")
         bubbles = info.get("bubbles", {}) or {}
@@ -984,9 +1581,9 @@ def annotate_and_save(
                     annotated, (mx, cy + 8), (mx + 14, cy - 8), (0, 0, 255), 2, cv2.LINE_AA
                 )
 
-    # ---- External non-ArUco summary overlay ------------------------------
-    if not closed and per_question:
-        _draw_external_summary_overlay(annotated, per_question, grading_result)
+    # ---- External non-ArUco summary footer (non-overlapping below sheet) --
+    if (is_external or not closed) and per_question:
+        annotated = _draw_external_summary_overlay(annotated, per_question, grading_result)
 
     # ---- Save ------------------------------------------------------------
     os.makedirs(output_dir, exist_ok=True)
@@ -1010,8 +1607,8 @@ def annotate_and_save(
 
 def _draw_external_summary_overlay(
     annotated: np.ndarray, per_question: dict, grading_result: dict
-) -> None:
-    """Draw a semi-transparent bottom summary strip for external non-ArUco sheets."""
+) -> np.ndarray:
+    """Append a crisp non-overlapping dark summary footer panel below an external sheet."""
     h, w = annotated.shape[:2]
     items: list[tuple[str, tuple[int, int, int]]] = []
     for q, info in per_question.items():
@@ -1031,33 +1628,31 @@ def _draw_external_summary_overlay(
                 items.append((f"{q}:{ans_str} [X]", (90, 90, 255)))
 
     if not items:
-        return
+        return annotated
 
-    n_cols = max(3, min(6, w // 180))
+    n_cols = max(3, min(6, w // 175))
     row_h = 26
-    max_rows = max(2, (h // 3) // row_h)
-    max_items = n_cols * max_rows
-    visible = items[:max_items]
+    n_rows = max(1, math.ceil(len(items) / n_cols))
+    max_rows = 12
+    visible = items[: n_cols * max_rows]
     n_rows = max(1, math.ceil(len(visible) / n_cols))
 
-    pad_y = 12
-    strip_h = min(h // 2, n_rows * row_h + pad_y * 2)
-    y0 = max(44, h - strip_h)
-
-    overlay = annotated.copy()
-    cv2.rectangle(overlay, (0, y0), (w, h), (18, 22, 30), -1)
-    cv2.addWeighted(overlay, 0.80, annotated, 0.20, 0, annotated)
+    pad_y = 14
+    strip_h = n_rows * row_h + pad_y * 2
+    footer = np.full((strip_h, w, 3), (20, 25, 35), dtype=np.uint8)
+    # Subtle top divider line between sheet and footer
+    cv2.line(footer, (0, 0), (w, 0), (56, 189, 248), 2)
 
     col_w = max(120, (w - 24) // n_cols)
-    font_scale = max(0.38, min(0.55, 0.48 * (w / float(W_PX))))
+    font_scale = max(0.38, min(0.54, 0.46 * (w / float(W_PX))))
     for idx, (label, color) in enumerate(visible):
         r_idx = idx // n_cols
         c_idx = idx % n_cols
         tx = 12 + c_idx * col_w
-        ty = y0 + pad_y + 18 + r_idx * row_h
-        if ty < h - 4:
+        ty = pad_y + 18 + r_idx * row_h
+        if ty < strip_h - 4:
             cv2.putText(
-                annotated,
+                footer,
                 label,
                 (tx, ty),
                 cv2.FONT_HERSHEY_SIMPLEX,
@@ -1066,6 +1661,8 @@ def _draw_external_summary_overlay(
                 1,
                 cv2.LINE_AA,
             )
+
+    return np.vstack([annotated, footer])
 
 
 def _true_answer_for(q: str, grading_result: dict) -> str | None:

@@ -33,3 +33,36 @@ def cleanup_old_files(
                     pass
 
     return removed
+
+
+def get_storage_usage(
+    directories: Iterable[str] = ("uploads", "exports"),
+) -> dict[str, object]:
+    """Compute file count and disk usage (bytes + MB) across ``directories``."""
+    total_files = 0
+    total_bytes = 0
+    per_dir: dict[str, dict[str, int]] = {}
+
+    for root_dir in directories:
+        d_files = 0
+        d_bytes = 0
+        if root_dir and os.path.isdir(root_dir):
+            for dirpath, _, filenames in os.walk(root_dir):
+                for fname in filenames:
+                    fpath = os.path.join(dirpath, fname)
+                    try:
+                        size = os.path.getsize(fpath)
+                        d_files += 1
+                        d_bytes += size
+                    except OSError:
+                        pass
+        per_dir[root_dir] = {"files": d_files, "bytes": d_bytes}
+        total_files += d_files
+        total_bytes += d_bytes
+
+    return {
+        "files": total_files,
+        "bytes": total_bytes,
+        "mb": round(total_bytes / (1024.0 * 1024.0), 2),
+        "per_dir": per_dir,
+    }

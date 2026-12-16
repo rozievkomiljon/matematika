@@ -28,10 +28,12 @@ from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel
 
 from app.config import settings
+from app.db.models import normalize_variant, parse_variant_label
 from app.db.session import async_session_factory, close_db, init_db
 from app.db.repository import (
     create_submission,
     get_exam,
+    get_exam_answer_key,
     get_group,
     get_submission,
     get_teacher,
@@ -40,6 +42,7 @@ from app.db.repository import (
 from app.services.omr_engine import (
     warp_sheet,
     warp_document_fallback,
+    decode_qr,
     classify_closed_questions,
     crop_handwriting_regions,
     crop_uncertain_rows,
@@ -194,7 +197,9 @@ async def api_scan(
 
     # --- OMR pipeline (ArUco or external non-ArUco fallback) ---------------
     provider = get_ocr_provider()
-    answer_key = exam.answer_key_json or {}
+    detected_variant = "1"
+    variant_undetected = False
+    answer_key = get_exam_answer_key(exam, "1")
     template_map: dict[str, Any] = {}
 
     try:
@@ -217,6 +222,14 @@ async def api_scan(
                     status_code=400,
                     detail="Exam has no template_map. Generate the PDF first.",
                 )
+            qr = await asyncio.to_thread(decode_qr, warped)
+            parsed_qr_v = parse_variant_label(qr.get("variant") if qr else None)
+            if parsed_qr_v and exam.has_variant(parsed_qr_v):
+                detected_variant = parsed_qr_v
+            elif exam.has_multiple_variants:
+                detected_variant = "1"
+                variant_undetected = True
+            answer_key = get_exam_answer_key(exam, detected_variant)
             template_map = exam.template_map_json
             closed_result = await asyncio.to_thread(
                 classify_closed_questions, warped, template_map
@@ -312,6 +325,15 @@ async def api_scan(
             full_result = await provider.extract_full_sheet(
                 warped_bytes, exam.sections_json or [], answer_key
             )
+            parsed_ocr_v = parse_variant_label(
+                full_result.get("variant") if isinstance(full_result, dict) else None
+            )
+            if parsed_ocr_v and exam.has_variant(parsed_ocr_v):
+                detected_variant = parsed_ocr_v
+            elif exam.has_multiple_variants:
+                detected_variant = "1"
+                variant_undetected = True
+            answer_key = get_exam_answer_key(exam, detected_variant)
             closed_result, ocr_result = full_sheet_to_grader_inputs(full_result)
     except RuntimeError as exc:
         raise HTTPException(status_code=502, detail=str(exc))
@@ -332,41 +354,54 @@ async def api_scan(
     # --- Save annotated file ----------------------------------------------
     output_dir = "uploads/annotated"
     os.makedirs(output_dir, exist_ok=True)
-    annotate_payload = {**grading_result, "answer_key": answer_key}
+    annotate_payload = {
+        **grading_result,
+        "answer_key": answer_key,
+        "variant": detected_variant,
+    }
+    is_external_sheet = not aruco_ok
     saved_path, renamed_filename = await asyncio.to_thread(
         annotate_and_save,
         warped,
-        template_map,
+        {} if is_external_sheet else template_map,
         annotate_payload,
         student_name,
         output_dir,
+        is_external=is_external_sheet,
     )
 
     # --- Persist submission ------------------------------------------------
     per_question = grading_result.get("per_question", {})
     closed_key = (answer_key.get("closed") or {}) if isinstance(answer_key, dict) else {}
     open_key = (answer_key.get("open") or {}) if isinstance(answer_key, dict) else {}
+    saved_answers: dict[str, Any] = {
+        "closed": {
+            q: per_question[q].get("student_answer")
+            for q in closed_key
+            if q in per_question
+        },
+        "open": {
+            q: per_question[q].get("student_answer")
+            for q in open_key
+            if q in per_question
+        },
+        "wrong": grading_result.get("wrong_questions", []),
+    }
+    if is_external_sheet:
+        saved_answers["is_external"] = True
+    if variant_undetected:
+        saved_answers["variant_undetected"] = True
+
     async with async_session_factory() as session:
         submission = await create_submission(
             session,
             exam_id=exam_id_int,
             student_name=student_name,
             raw_ocr_name=raw_ocr_name,
+            variant=detected_variant,
             score=score,
             total=total,
-            answers_json={
-                "closed": {
-                    q: per_question[q].get("student_answer")
-                    for q in closed_key
-                    if q in per_question
-                },
-                "open": {
-                    q: per_question[q].get("student_answer")
-                    for q in open_key
-                    if q in per_question
-                },
-                "wrong": grading_result.get("wrong_questions", []),
-            },
+            answers_json=saved_answers,
             low_confidence_json={},
             anomalies_json=grading_result.get("anomalies", []),
             raw_image_path="",
@@ -409,6 +444,8 @@ async def api_scan(
         {
             "submission_id": submission_id,
             "student_name": student_name,
+            "variant": detected_variant,
+            "variant_undetected": variant_undetected,
             "score": score,
             "total": total,
             "percentage": pct,
@@ -440,6 +477,7 @@ async def api_patch_submission(
         await session.refresh(submission)
 
         student_name = submission.student_name
+        sub_variant = normalize_variant(getattr(submission, "variant", "1"))
         annotated_image_path = submission.annotated_image_path
         sub_id = submission.id
         score = float(submission.score)
@@ -466,6 +504,7 @@ async def api_patch_submission(
             "percentage": pct,
             "answers": {},
             "anomalies": anomalies,
+            "variant": sub_variant,
         },
         student_name,
         output_dir,

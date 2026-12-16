@@ -257,6 +257,9 @@ def are_math_equivalent(student_ans: Any, correct_ans: Any) -> bool:
         return False
 
 
+is_equivalent = are_math_equivalent
+
+
 # ---------------------------------------------------------------------------
 # Submission grading
 # ---------------------------------------------------------------------------

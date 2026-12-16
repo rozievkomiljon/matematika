@@ -17,6 +17,8 @@ class Settings(BaseSettings):
     # Telegram Bot
     TELEGRAM_BOT_TOKEN: str = ""
     BOT_USERNAME: str = ""
+    # Comma-separated owner/admin Telegram user IDs (empty = open access)
+    ADMIN_IDS: str = ""
 
     # Database (async SQLAlchemy + aiosqlite for dev/tests)
     DATABASE_URL: str = "sqlite+aiosqlite:///./titul.db"
@@ -53,6 +55,16 @@ class Settings(BaseSettings):
     # WebApp / Dev
     DEV_MODE: bool = True                       # bypass Telegram initData validation in dev
     WEBAPP_URL: str = ""                        # public HTTPS URL for Mini App (e.g. https://titul.example.com)
+
+    @property
+    def admin_ids_set(self) -> set[int]:
+        """Parse comma-separated ``ADMIN_IDS`` into a set of integer Telegram IDs."""
+        ids: set[int] = set()
+        for raw in (self.ADMIN_IDS or "").split(","):
+            token = raw.strip()
+            if token and token.lstrip("-").isdigit():
+                ids.add(int(token))
+        return ids
 
 
 settings = Settings()

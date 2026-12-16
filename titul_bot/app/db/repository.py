@@ -6,16 +6,29 @@ transaction boundary. This keeps the repository test-friendly and framework
 agnostic.
 """
 
+import copy
+from datetime import datetime, timezone
 import os
 import re
 from typing import Any
 
 import cv2
 import numpy as np
-from sqlalchemy import select, update
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.db.models import Exam, StudentGroup, Submission, Teacher, default_sections_json
+from app.db.models import (
+    AllowedUser,
+    Exam,
+    Student,
+    StudentGroup,
+    Submission,
+    Teacher,
+    default_sections_json,
+    normalize_group_category,
+    normalize_variant,
+    parse_variant_label,
+)
 
 # Unsafe filesystem characters (plus whitespace) are replaced with "_".
 # Uzbek Latin letters are kept as-is.
@@ -98,10 +111,15 @@ async def create_group(
     teacher_id: int,
     name: str,
     roster: list[str] | None = None,
+    category: str = "Boshqa",
+    schedule_note: str | None = None,
 ) -> StudentGroup:
+    cleaned_sched = (schedule_note or "").strip() or None
     group = StudentGroup(
         teacher_id=teacher_id,
         name=name.strip(),
+        category=normalize_group_category(category),
+        schedule_note=cleaned_sched,
         roster_json=list(roster) if roster is not None else [],
     )
     session.add(group)
@@ -120,14 +138,46 @@ async def get_group(
 
 
 async def list_groups(
-    session: AsyncSession, *, teacher_id: int
+    session: AsyncSession,
+    *,
+    teacher_id: int,
+    category: str | None = None,
 ) -> list[StudentGroup]:
-    result = await session.execute(
-        select(StudentGroup)
-        .where(StudentGroup.teacher_id == teacher_id)
-        .order_by(StudentGroup.created_at.desc(), StudentGroup.id.desc())
-    )
+    stmt = select(StudentGroup).where(StudentGroup.teacher_id == teacher_id)
+    if category and category.strip() and category.strip().lower() != "hammasi":
+        norm_cat = normalize_group_category(category)
+        if norm_cat == "Boshqa":
+            stmt = stmt.where(
+                or_(StudentGroup.category == "Boshqa", StudentGroup.category.is_(None))
+            )
+        else:
+            stmt = stmt.where(StudentGroup.category == norm_cat)
+    stmt = stmt.order_by(StudentGroup.created_at.desc(), StudentGroup.id.desc())
+    result = await session.execute(stmt)
     return list(result.scalars().all())
+
+
+async def update_group_classification(
+    session: AsyncSession,
+    *,
+    group_id: int,
+    category: str | None = None,
+    schedule_note: str | None = None,
+    clear_schedule: bool = False,
+) -> StudentGroup | None:
+    """Update a group's ``category`` and/or optional ``schedule_note``."""
+    group = await get_group(session, group_id=group_id)
+    if group is None:
+        return None
+    if category is not None:
+        group.category = normalize_group_category(category)
+    if clear_schedule:
+        group.schedule_note = None
+    elif schedule_note is not None:
+        group.schedule_note = schedule_note.strip() or None
+    await session.flush()
+    await session.refresh(group)
+    return group
 
 
 async def rename_group(
@@ -177,6 +227,164 @@ async def delete_group(session: AsyncSession, *, group_id: int) -> bool:
     return True
 
 
+async def link_group_chat(
+    session: AsyncSession, *, group_id: int, telegram_chat_id: int
+) -> StudentGroup | None:
+    """Link a Telegram group/channel chat ID to a ``StudentGroup`` and its linked exams."""
+    group = await get_group(session, group_id=group_id)
+    if group is None:
+        return None
+    chat_id = int(telegram_chat_id)
+    group.telegram_chat_id = chat_id
+    await session.execute(
+        update(Exam)
+        .where(Exam.group_id == group_id)
+        .values(telegram_chat_id=chat_id)
+    )
+    await session.flush()
+    await session.refresh(group)
+    return group
+
+
+async def link_exam_chat(
+    session: AsyncSession, *, exam_id: int, telegram_chat_id: int
+) -> Exam | None:
+    """Link a Telegram group/channel chat ID to an ``Exam`` (and its group if unlinked)."""
+    exam = await get_exam(session, exam_id=exam_id)
+    if exam is None:
+        return None
+    chat_id = int(telegram_chat_id)
+    exam.telegram_chat_id = chat_id
+    if exam.group_id is not None:
+        group = await get_group(session, group_id=exam.group_id)
+        if group is not None and group.telegram_chat_id is None:
+            group.telegram_chat_id = chat_id
+    await session.flush()
+    await session.refresh(exam)
+    return exam
+
+
+async def resolve_exam_chat_id(
+    session: AsyncSession, *, exam_id: int
+) -> int | None:
+    """Return the linked Telegram chat ID for ``exam_id`` (exam first, then group)."""
+    exam = await get_exam(session, exam_id=exam_id)
+    if exam is None:
+        return None
+    if exam.telegram_chat_id is not None:
+        return int(exam.telegram_chat_id)
+    if exam.group_id is not None:
+        group = await get_group(session, group_id=exam.group_id)
+        if group is not None and group.telegram_chat_id is not None:
+            return int(group.telegram_chat_id)
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Student (Direct Telegram registration)
+# ---------------------------------------------------------------------------
+
+
+async def upsert_student_link(
+    session: AsyncSession,
+    *,
+    group_id: int,
+    full_name: str,
+    telegram_user_id: int,
+) -> Student:
+    """Link a student's ``telegram_user_id`` to a ``StudentGroup`` roster entry."""
+    from app.services.roster_matcher import _normalize_name
+
+    cleaned_name = full_name.strip()
+    uid = int(telegram_user_id)
+
+    result = await session.execute(
+        select(Student).where(Student.group_id == group_id)
+    )
+    existing_students = list(result.scalars().all())
+
+    # 1. Check if this telegram_user_id is already linked in this group
+    student = next(
+        (s for s in existing_students if s.telegram_user_id == uid), None
+    )
+    # 2. Or check if a student record with the same normalized name exists
+    if student is None:
+        norm = _normalize_name(cleaned_name)
+        student = next(
+            (s for s in existing_students if _normalize_name(s.full_name) == norm),
+            None,
+        )
+
+    if student is not None:
+        student.full_name = cleaned_name
+        student.telegram_user_id = uid
+    else:
+        student = Student(
+            group_id=group_id,
+            full_name=cleaned_name,
+            telegram_user_id=uid,
+        )
+        session.add(student)
+
+    # Keep group.roster_json in sync if this name wasn't listed yet
+    group = await get_group(session, group_id=group_id)
+    if group is not None:
+        roster = list(group.roster_json or [])
+        norm = _normalize_name(cleaned_name)
+        if not any(_normalize_name(r) == norm for r in roster):
+            roster.append(cleaned_name)
+            group.roster_json = roster
+
+    await session.flush()
+    await session.refresh(student)
+    return student
+
+
+async def list_students_by_group(
+    session: AsyncSession, *, group_id: int
+) -> list[Student]:
+    result = await session.execute(
+        select(Student)
+        .where(Student.group_id == group_id)
+        .order_by(Student.full_name.asc())
+    )
+    return list(result.scalars().all())
+
+
+async def get_linked_students_for_exam(
+    session: AsyncSession, *, exam_id: int
+) -> list[Student]:
+    """Return linked ``Student`` records (with ``telegram_user_id``) for ``exam_id``."""
+    exam = await get_exam(session, exam_id=exam_id)
+    if exam is None:
+        return []
+    if exam.group_id is not None:
+        result = await session.execute(
+            select(Student)
+            .where(
+                Student.group_id == exam.group_id,
+                Student.telegram_user_id.is_not(None),
+            )
+            .order_by(Student.full_name.asc())
+        )
+        return list(result.scalars().all())
+
+    # Fallback when exam has no group_id: search all groups belonging to this teacher
+    groups = await list_groups(session, teacher_id=exam.teacher_id)
+    group_ids = [g.id for g in groups]
+    if not group_ids:
+        return []
+    result = await session.execute(
+        select(Student)
+        .where(
+            Student.group_id.in_(group_ids),
+            Student.telegram_user_id.is_not(None),
+        )
+        .order_by(Student.full_name.asc())
+    )
+    return list(result.scalars().all())
+
+
 # ---------------------------------------------------------------------------
 # Exam
 # ---------------------------------------------------------------------------
@@ -192,10 +400,29 @@ async def create_exam(
     closed_count: int = 35,
     open_count: int = 10,
     answer_key_json: dict | None = None,
+    variants_json: dict[str, dict] | None = None,
     sections_json: list[dict] | None = None,
     template_map_json: dict | None = None,
     roster_json: list[str] | None = None,
+    telegram_chat_id: int | None = None,
 ) -> Exam:
+    norm_variants: dict[str, dict] | None = None
+    if isinstance(variants_json, dict) and variants_json:
+        norm_variants = {}
+        for k, v in variants_json.items():
+            vk = parse_variant_label(k)
+            if vk and isinstance(v, dict) and v:
+                norm_variants[vk] = dict(v)
+
+    ak = dict(answer_key_json) if isinstance(answer_key_json, dict) else {}
+    if norm_variants is not None:
+        if "1" in norm_variants and not ak:
+            ak = dict(norm_variants["1"])
+        elif ak and "1" not in norm_variants:
+            norm_variants["1"] = dict(ak)
+    elif ak:
+        norm_variants = {"1": dict(ak)}
+
     exam = Exam(
         teacher_id=teacher_id,
         title=title,
@@ -203,12 +430,51 @@ async def create_exam(
         group_name=group_name,
         closed_count=closed_count,
         open_count=open_count,
-        answer_key_json=answer_key_json if answer_key_json is not None else {},
+        answer_key_json=ak,
+        variants_json=norm_variants,
         sections_json=sections_json if sections_json is not None else default_sections_json(),
         template_map_json=template_map_json,
         roster_json=roster_json,
+        telegram_chat_id=telegram_chat_id,
     )
     session.add(exam)
+    await session.flush()
+    await session.refresh(exam)
+    return exam
+
+
+def get_exam_answer_key(
+    exam: Exam | None, variant: Any = "1", *, fallback: bool = True
+) -> dict:
+    """Resolve the answer key dict for ``variant`` on ``exam`` (V1 fallback)."""
+    if exam is None:
+        return {}
+    if hasattr(exam, "get_answer_key"):
+        return exam.get_answer_key(variant, fallback=fallback)
+    return getattr(exam, "answer_key_json", None) or {}
+
+
+async def set_exam_variant_key(
+    session: AsyncSession,
+    *,
+    exam_id: int,
+    variant: Any,
+    answer_key: dict,
+) -> Exam | None:
+    """Set or update the answer key for one variant (``"1"``..``"4"``).
+
+    Updating Variant ``"1"`` also synchronizes ``Exam.answer_key_json`` for
+    100% backward compatibility with legacy single-key callers.
+    """
+    exam = await get_exam(session, exam_id=exam_id)
+    if exam is None:
+        return None
+    norm_v = normalize_variant(variant)
+    vmap = dict(exam.get_variants_map())
+    vmap[norm_v] = dict(answer_key or {})
+    exam.variants_json = {k: vmap[k] for k in sorted(vmap, key=int)}
+    if norm_v == "1":
+        exam.answer_key_json = dict(answer_key or {})
     await session.flush()
     await session.refresh(exam)
     return exam
@@ -265,6 +531,7 @@ async def create_submission(
     exam_id: int,
     student_name: str,
     raw_ocr_name: str,
+    variant: str = "1",
     score: float = 0.0,
     total: float = 0.0,
     answers_json: dict | None = None,
@@ -281,6 +548,7 @@ async def create_submission(
         exam_id=exam_id,
         student_name=student_name,
         raw_ocr_name=raw_ocr_name,
+        variant=normalize_variant(variant),
         score=score,
         total=total,
         percentage=percentage,
@@ -320,7 +588,7 @@ async def get_submissions_by_exam(
     result = await session.execute(
         select(Submission)
         .where(Submission.exam_id == exam_id)
-        .order_by(Submission.created_at.desc())
+        .order_by(Submission.created_at.desc(), Submission.id.desc())
     )
     return list(result.scalars().all())
 
@@ -376,19 +644,97 @@ async def get_review_queue(
 ) -> list[Submission]:
     """Flagged submissions for the teacher review queue.
 
-    A submission is flagged when the student name could not be recognised
-    (``Noma'lum``) or when OMR/OCR produced anomalies (blank / uncertain /
-    double-marked / low-confidence questions). Oldest scans are reviewed first.
+    A submission is flagged when the student name is still ``Noma'lum``, when
+    OMR/OCR produced anomalies (blank / uncertain / double-marked /
+    low-confidence questions), or when the variant was not auto-detected on a
+    multi-variant exam. Submissions explicitly approved via
+    :func:`approve_submission` are excluded. Oldest scans are reviewed first.
     """
     submissions = await get_submissions_by_exam(session, exam_id=exam_id)
-    flagged = [
-        sub
-        for sub in reversed(submissions)
-        if _is_unknown_student_name(sub.student_name)
-        or _is_unknown_student_name(sub.raw_ocr_name)
-        or bool(sub.anomalies_json)
-    ]
+    flagged: list[Submission] = []
+    for sub in reversed(submissions):
+        ans_json = sub.answers_json if isinstance(sub.answers_json, dict) else {}
+        if ans_json.get("reviewed") is True:
+            continue
+        if (
+            _is_unknown_student_name(sub.student_name)
+            or bool(sub.anomalies_json)
+            or bool(ans_json.get("variant_undetected"))
+            or bool(ans_json.get("variant_warning"))
+        ):
+            flagged.append(sub)
     return flagged
+
+
+async def compute_student_progress_deltas(
+    session: AsyncSession, *, exam_id: int
+) -> dict[str, float]:
+    """Compare each student's percentage against the immediately preceding graded exam
+    in the same ``StudentGroup``.
+
+    Returns ``{normalized_student_name: round(curr_pct - prev_pct, 1)}``.
+    Returns ``{}`` if the exam has no group or no earlier graded exam exists.
+    """
+    from app.services.roster_matcher import _normalize_name
+
+    exam = await get_exam(session, exam_id=exam_id)
+    if exam is None or exam.group_id is None:
+        return {}
+
+    group_exams = await get_exams_by_group(session, group_id=exam.group_id)
+    earlier_exams = [
+        other
+        for other in group_exams
+        if other.id != exam.id
+        and (
+            (other.created_at is not None and exam.created_at is not None and other.created_at < exam.created_at)
+            or (other.created_at == exam.created_at and other.id < exam.id)
+            or ((other.created_at is None or exam.created_at is None) and other.id < exam.id)
+        )
+    ]
+
+    prev_subs: list[Submission] = []
+    for candidate in earlier_exams:
+        subs = await get_submissions_by_exam(session, exam_id=candidate.id)
+        if subs:
+            prev_subs = subs
+            break
+
+    if not prev_subs:
+        return {}
+
+    prev_pct_by_name: dict[str, float] = {}
+    for sub in prev_subs:
+        norm = _normalize_name(sub.student_name or "")
+        if norm and norm not in prev_pct_by_name:
+            prev_pct_by_name[norm] = float(sub.percentage or 0.0)
+
+    curr_subs = await get_submissions_by_exam(session, exam_id=exam_id)
+    deltas: dict[str, float] = {}
+    for sub in curr_subs:
+        norm = _normalize_name(sub.student_name or "")
+        if norm and norm in prev_pct_by_name and norm not in deltas:
+            deltas[norm] = round(float(sub.percentage or 0.0) - prev_pct_by_name[norm], 1)
+    return deltas
+
+
+async def approve_submission(
+    session: AsyncSession, *, submission_id: int
+) -> Submission | None:
+    """Mark a flagged submission as verified/approved so it leaves the review queue."""
+    sub = await get_submission(session, submission_id=submission_id)
+    if sub is None:
+        return None
+    ans_json = dict(sub.answers_json or {}) if isinstance(sub.answers_json, dict) else {}
+    ans_json.pop("variant_undetected", None)
+    ans_json.pop("variant_warning", None)
+    ans_json["reviewed"] = True
+    sub.answers_json = ans_json
+    sub.anomalies_json = []
+    await session.flush()
+    await session.refresh(sub)
+    return sub
+
 
 
 async def update_submission_question(
@@ -415,7 +761,8 @@ async def update_submission_question(
         return None
 
     exam = await get_exam(session, exam_id=sub.exam_id)
-    answer_key = (exam.answer_key_json or {}) if exam else {}
+    sub_variant = normalize_variant(getattr(sub, "variant", "1"))
+    answer_key = get_exam_answer_key(exam, sub_variant)
     template_map = (exam.template_map_json or {}) if exam else {}
 
     closed_key: dict[str, Any] = dict((answer_key.get("closed") or {}))
@@ -513,12 +860,19 @@ async def update_submission_question(
             "selected": selected,
         }
 
-    sub.answers_json = {
+    is_external = bool(ans_json.get("is_external"))
+    updated_answers_json: dict[str, Any] = {
         "closed": closed_saved,
         "open": open_saved,
         "wrong": wrong,
         "overridden": overridden,
     }
+    if is_external:
+        updated_answers_json["is_external"] = True
+    if ans_json.get("variant_undetected"):
+        updated_answers_json["variant_undetected"] = True
+
+    sub.answers_json = updated_answers_json
     sub.anomalies_json = anomalies
     sub.score = score
     sub.total = total
@@ -529,7 +883,7 @@ async def update_submission_question(
     base_img = _load_annotation_canvas(sub)
     saved_path, renamed_filename = annotate_and_save(
         base_img,
-        template_map or {},
+        {} if is_external else (template_map or {}),
         {
             "score": score,
             "total": total,
@@ -537,9 +891,11 @@ async def update_submission_question(
             "answers": answers_view,
             "anomalies": anomalies or [],
             "answer_key": answer_key,
+            "variant": sub_variant,
         },
         sub.student_name,
         output_dir,
+        is_external=is_external,
     )
     sub.annotated_image_path = saved_path
     sub.renamed_filename = renamed_filename
@@ -549,11 +905,12 @@ async def update_submission_question(
     return sub
 
 
+
 def _load_annotation_canvas(sub: Submission) -> np.ndarray:
-    """Load an existing annotated/raw image if present, or fall back to a blank A4 canvas."""
+    """Load clean raw warped image (preferred) or existing annotated image, else blank A4."""
     from app.services.omr_engine import read_image
 
-    for candidate in (sub.annotated_image_path, sub.raw_image_path):
+    for candidate in (sub.raw_image_path, sub.annotated_image_path):
         if candidate and os.path.exists(candidate):
             img = read_image(candidate)
             if img is not None:
@@ -561,106 +918,194 @@ def _load_annotation_canvas(sub: Submission) -> np.ndarray:
     return np.full((1754, 1240, 3), 255, dtype=np.uint8)
 
 
+def _regrade_submission_object(
+    sub: Submission,
+    *,
+    answer_key: dict,
+    template_map: dict,
+    output_dir: str,
+    clear_variant_undetected: bool = False,
+) -> None:
+    """Re-grade one ``Submission`` in-place against ``answer_key`` and re-render JPG."""
+    from app.services.math_grader import grade_submission
+    from app.services.omr_engine import annotate_and_save
+
+    ans_json = sub.answers_json or {}
+    closed_saved = (ans_json.get("closed") or {}) if isinstance(ans_json, dict) else {}
+    open_saved = (ans_json.get("open") or {}) if isinstance(ans_json, dict) else {}
+
+    anomaly_by_q: dict[str, str] = {}
+    omr_anomalies: list[dict] = []
+    if isinstance(sub.anomalies_json, list):
+        for item in sub.anomalies_json:
+            if isinstance(item, dict) and item.get("question") is not None:
+                q_id = str(item["question"])
+                atype = str(item.get("type", ""))
+                anomaly_by_q[q_id] = atype
+                if atype == "double_mark":
+                    omr_anomalies.append(item)
+
+    closed_answers: dict[str, dict] = {}
+    for q, selected in closed_saved.items():
+        qs = str(q)
+        atype = anomaly_by_q.get(qs)
+        if atype == "double_mark":
+            state = "double_mark"
+        elif selected is None or str(selected).strip() == "":
+            state = "blank"
+        elif atype == "low_confidence":
+            state = "low_confidence"
+        else:
+            state = "filled"
+        closed_answers[qs] = {"selected": selected, "state": state}
+
+    open_answers: dict[str, dict] = {}
+    for q, val in open_saved.items():
+        qs = str(q)
+        atype = anomaly_by_q.get(qs)
+        if val is None or str(val).strip() == "":
+            status = "blank"
+            conf = 0.0
+        elif atype == "low_confidence":
+            status = "low_confidence"
+            conf = 0.5
+        else:
+            status = "filled"
+            conf = 1.0
+        open_answers[qs] = {"value": val or "", "confidence": conf, "status": status}
+
+    grading_result = grade_submission(
+        {"answers": closed_answers, "anomalies": omr_anomalies},
+        {"open_answers": open_answers},
+        answer_key,
+    )
+
+    is_external = bool(isinstance(ans_json, dict) and ans_json.get("is_external"))
+    sub_variant = normalize_variant(getattr(sub, "variant", "1"))
+    sub.score = float(grading_result["score"])
+    sub.total = float(grading_result["total"])
+    sub.percentage = float(grading_result["percentage"])
+    new_answers_json: dict[str, Any] = {
+        "closed": dict(closed_saved),
+        "open": dict(open_saved),
+        "wrong": grading_result.get("wrong_questions", []),
+    }
+    if is_external:
+        new_answers_json["is_external"] = True
+    if not clear_variant_undetected and isinstance(ans_json, dict):
+        if ans_json.get("variant_undetected"):
+            new_answers_json["variant_undetected"] = True
+        if ans_json.get("variant_warning"):
+            new_answers_json["variant_warning"] = ans_json["variant_warning"]
+        if ans_json.get("variant_source"):
+            new_answers_json["variant_source"] = ans_json["variant_source"]
+    sub.answers_json = new_answers_json
+    sub.anomalies_json = grading_result.get("anomalies", [])
+
+    os.makedirs(output_dir, exist_ok=True)
+    base_img = _load_annotation_canvas(sub)
+    saved_path, renamed_filename = annotate_and_save(
+        base_img,
+        {} if is_external else template_map,
+        {**grading_result, "answer_key": answer_key, "variant": sub_variant},
+        sub.student_name,
+        output_dir,
+        is_external=is_external,
+    )
+    sub.annotated_image_path = saved_path
+    sub.renamed_filename = renamed_filename
+
+
 async def regrade_exam_submissions(
     session: AsyncSession,
     *,
     exam_id: int,
-    new_answer_key: dict,
+    new_answer_key: dict | None = None,
+    variant: str | None = None,
     output_dir: str = "uploads/annotated",
 ) -> list[Submission]:
-    """Update ``Exam.answer_key_json`` and re-grade all existing submissions.
+    """Update answer key (optional) and re-grade existing submissions by variant.
 
     Recalculates ``score``, ``total``, ``percentage``, ``renamed_filename``,
-    and re-renders annotated JPGs for every submission belonging to ``exam_id``.
+    and re-renders annotated JPGs for every submission belonging to ``exam_id``
+    using each submission's matched ``variant`` answer key.
     """
-    from app.services.math_grader import grade_submission
-    from app.services.omr_engine import annotate_and_save
-
     exam = await get_exam(session, exam_id=exam_id)
     if exam is None:
         return []
 
-    exam.answer_key_json = new_answer_key
+    if new_answer_key is not None:
+        target_v = normalize_variant(variant) if variant is not None else "1"
+        await set_exam_variant_key(
+            session, exam_id=exam_id, variant=target_v, answer_key=new_answer_key
+        )
+        await session.refresh(exam)
+
     submissions = await get_submissions_by_exam(session, exam_id=exam_id)
     template_map = exam.template_map_json or {}
     os.makedirs(output_dir, exist_ok=True)
 
     for sub in submissions:
-        ans_json = sub.answers_json or {}
-        closed_saved = (ans_json.get("closed") or {}) if isinstance(ans_json, dict) else {}
-        open_saved = (ans_json.get("open") or {}) if isinstance(ans_json, dict) else {}
-
-        anomaly_by_q: dict[str, str] = {}
-        omr_anomalies: list[dict] = []
-        if isinstance(sub.anomalies_json, list):
-            for item in sub.anomalies_json:
-                if isinstance(item, dict) and item.get("question") is not None:
-                    q_id = str(item["question"])
-                    atype = str(item.get("type", ""))
-                    anomaly_by_q[q_id] = atype
-                    if atype == "double_mark":
-                        omr_anomalies.append(item)
-
-        closed_answers: dict[str, dict] = {}
-        for q, selected in closed_saved.items():
-            qs = str(q)
-            atype = anomaly_by_q.get(qs)
-            if atype == "double_mark":
-                state = "double_mark"
-            elif selected is None or str(selected).strip() == "":
-                state = "blank"
-            elif atype == "low_confidence":
-                state = "low_confidence"
-            else:
-                state = "filled"
-            closed_answers[qs] = {"selected": selected, "state": state}
-
-        open_answers: dict[str, dict] = {}
-        for q, val in open_saved.items():
-            qs = str(q)
-            atype = anomaly_by_q.get(qs)
-            if val is None or str(val).strip() == "":
-                status = "blank"
-                conf = 0.0
-            elif atype == "low_confidence":
-                status = "low_confidence"
-                conf = 0.5
-            else:
-                status = "filled"
-                conf = 1.0
-            open_answers[qs] = {"value": val or "", "confidence": conf, "status": status}
-
-        grading_result = grade_submission(
-            {"answers": closed_answers, "anomalies": omr_anomalies},
-            {"open_answers": open_answers},
-            new_answer_key,
+        sub_variant = normalize_variant(getattr(sub, "variant", "1"))
+        variant_key = get_exam_answer_key(exam, sub_variant)
+        _regrade_submission_object(
+            sub,
+            answer_key=variant_key,
+            template_map=template_map,
+            output_dir=output_dir,
         )
-
-        sub.score = float(grading_result["score"])
-        sub.total = float(grading_result["total"])
-        sub.percentage = float(grading_result["percentage"])
-        sub.answers_json = {
-            "closed": dict(closed_saved),
-            "open": dict(open_saved),
-            "wrong": grading_result.get("wrong_questions", []),
-        }
-        sub.anomalies_json = grading_result.get("anomalies", [])
-
-        base_img = _load_annotation_canvas(sub)
-        saved_path, renamed_filename = annotate_and_save(
-            base_img,
-            template_map,
-            {**grading_result, "answer_key": new_answer_key},
-            sub.student_name,
-            output_dir,
-        )
-        sub.annotated_image_path = saved_path
-        sub.renamed_filename = renamed_filename
         await session.flush()
         await session.refresh(sub)
 
     await session.flush()
     return submissions
+
+
+async def switch_submission_variant(
+    session: AsyncSession,
+    *,
+    submission_id: int,
+    target_variant: str | None = None,
+    output_dir: str = "uploads/annotated",
+) -> Submission | None:
+    """Switch a submission to another variant, regrade immediately, and re-render JPG.
+
+    When ``target_variant`` is omitted, toggles ``"1" <-> "2"`` (or cycles through
+    all configured variants on the exam in ascending order).
+    """
+    sub = await get_submission(session, submission_id=submission_id)
+    if sub is None:
+        return None
+    exam = await get_exam(session, exam_id=sub.exam_id)
+    if exam is None:
+        return None
+
+    available = exam.available_variants
+    current = normalize_variant(getattr(sub, "variant", "1"))
+    if target_variant is not None:
+        next_variant = normalize_variant(target_variant)
+    else:
+        if len(available) <= 1:
+            next_variant = "2" if current == "1" else "1"
+        elif current in available:
+            idx = available.index(current)
+            next_variant = available[(idx + 1) % len(available)]
+        else:
+            next_variant = available[0]
+
+    sub.variant = next_variant
+    variant_key = get_exam_answer_key(exam, next_variant)
+    _regrade_submission_object(
+        sub,
+        answer_key=variant_key,
+        template_map=exam.template_map_json or {},
+        output_dir=output_dir,
+        clear_variant_undetected=True,
+    )
+    await session.flush()
+    await session.refresh(sub)
+    return sub
+
 
 
 async def override_submission_question(
@@ -683,8 +1128,9 @@ async def override_submission_question(
     if sub is None:
         return None
     exam = await get_exam(session, exam_id=sub.exam_id)
+    sub_variant = normalize_variant(getattr(sub, "variant", "1"))
     template_map = exam.template_map_json if exam else {}
-    answer_key = (exam.answer_key_json or {}) if exam else {}
+    answer_key = get_exam_answer_key(exam, sub_variant)
 
     q_str = str(question)
     ans_json = dict(sub.answers_json or {})
@@ -716,12 +1162,16 @@ async def override_submission_question(
         if sub.total > 0 and sub.score > sub.total:
             sub.score = float(sub.total)
 
-    sub.answers_json = {
+    is_external = bool(ans_json.get("is_external"))
+    updated_override_json: dict[str, Any] = {
         "closed": closed_saved,
         "open": open_saved,
         "wrong": wrong_list,
         "overridden": overridden,
     }
+    if is_external:
+        updated_override_json["is_external"] = True
+    sub.answers_json = updated_override_json
     sub.percentage = (
         round((sub.score / sub.total) * 100, 2) if sub.total > 0 else 0.0
     )
@@ -730,16 +1180,18 @@ async def override_submission_question(
     base_img = _load_annotation_canvas(sub)
     saved_path, renamed_filename = annotate_and_save(
         base_img,
-        template_map or {},
+        {} if is_external else (template_map or {}),
         {
             "score": float(sub.score),
             "total": float(sub.total),
             "percentage": float(sub.percentage),
             "answers": {},
             "anomalies": sub.anomalies_json or [],
+            "variant": sub_variant,
         },
         sub.student_name,
         output_dir,
+        is_external=is_external,
     )
     sub.annotated_image_path = saved_path
     sub.renamed_filename = renamed_filename
@@ -747,3 +1199,252 @@ async def override_submission_question(
     await session.flush()
     await session.refresh(sub)
     return sub
+
+
+# ---------------------------------------------------------------------------
+# Duplicate Student Guard & 1-Tap Exam Cloning
+# ---------------------------------------------------------------------------
+
+
+def _is_unknown_student_name(name: str | None) -> bool:
+    low = str(name or "").strip().lower()
+    if not low:
+        return True
+    return "noma" in low and "lum" in low
+
+
+async def find_duplicate_submission(
+    session: AsyncSession,
+    *,
+    exam_id: int,
+    student_name: str,
+    exclude_submission_id: int | None = None,
+) -> Submission | None:
+    """Return an existing submission for the same normalized student name in ``exam_id``.
+
+    Excludes ``"Noma'lum"`` / blank names and ``exclude_submission_id``.
+    """
+    from app.services.roster_matcher import _normalize_name
+
+    if _is_unknown_student_name(student_name):
+        return None
+    target_norm = _normalize_name(student_name)
+    if not target_norm:
+        return None
+
+    subs = await get_submissions_by_exam(session, exam_id=exam_id)
+    for sub in subs:
+        if exclude_submission_id is not None and int(sub.id) == int(exclude_submission_id):
+            continue
+        if _is_unknown_student_name(sub.student_name):
+            continue
+        if _normalize_name(sub.student_name) == target_norm:
+            return sub
+    return None
+
+
+async def clone_exam(
+    session: AsyncSession,
+    *,
+    source_exam_id: int,
+    new_title: str | None = None,
+) -> Exam | None:
+    """Clone an exam's layout, grading structure, and linked group into a fresh exam.
+
+    The cloned exam starts with an empty answer key so the teacher can enter
+    the new exam's answer key immediately.
+    """
+    source = await get_exam(session, exam_id=source_exam_id)
+    if source is None:
+        return None
+
+    cloned_title = (new_title or f"{source.title} (nusxa)").strip()
+    cloned = Exam(
+        teacher_id=source.teacher_id,
+        title=cloned_title,
+        group_id=source.group_id,
+        group_name=source.group_name,
+        closed_count=int(source.closed_count or 0),
+        open_count=int(source.open_count or 0),
+        answer_key_json={},
+        variants_json=None,
+        sections_json=copy.deepcopy(list(source.sections_json or [])),
+        template_map_json=None,
+        roster_json=list(source.roster_json) if source.roster_json else None,
+        telegram_chat_id=source.telegram_chat_id,
+    )
+    session.add(cloned)
+    await session.flush()
+    await session.refresh(cloned)
+    return cloned
+
+
+# ---------------------------------------------------------------------------
+# Owner-Controlled Whitelist (AllowedUser) & Admin Usage Stats
+# ---------------------------------------------------------------------------
+
+
+def _utc_now_naive() -> datetime:
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+def _norm_username(username: str | None) -> str | None:
+    cleaned = str(username or "").strip().lstrip("@").lower()
+    return cleaned or None
+
+
+def _is_not_expired(expires_at: datetime | None) -> bool:
+    if expires_at is None:
+        return True
+    exp_naive = (
+        expires_at.astimezone(timezone.utc).replace(tzinfo=None)
+        if expires_at.tzinfo is not None
+        else expires_at
+    )
+    return exp_naive > _utc_now_naive()
+
+
+async def is_user_allowed(
+    session: AsyncSession,
+    *,
+    telegram_user_id: int,
+    username: str | None = None,
+) -> bool:
+    """Return ``True`` if an active, non-expired ``AllowedUser`` matches this user."""
+    uid = int(telegram_user_id)
+    result = await session.execute(
+        select(AllowedUser).where(AllowedUser.telegram_user_id == uid)
+    )
+    row = result.scalar_one_or_none()
+    if row is not None:
+        return bool(row.is_active) and _is_not_expired(row.expires_at)
+
+    norm_un = _norm_username(username)
+    if norm_un:
+        res_un = await session.execute(
+            select(AllowedUser).where(AllowedUser.username == norm_un)
+        )
+        row_un = res_un.scalar_one_or_none()
+        if row_un is not None and bool(row_un.is_active) and _is_not_expired(row_un.expires_at):
+            if row_un.telegram_user_id is None:
+                row_un.telegram_user_id = uid
+                await session.flush()
+            return True
+    return False
+
+
+async def grant_allowed_user(
+    session: AsyncSession,
+    *,
+    telegram_user_id: int | None = None,
+    username: str | None = None,
+    full_name: str | None = None,
+    role: str = "teacher",
+    expires_at: datetime | None = None,
+) -> AllowedUser:
+    """Create or reactivate an ``AllowedUser`` entry (by numeric ID or ``@username``)."""
+    uid = int(telegram_user_id) if telegram_user_id is not None else None
+    norm_un = _norm_username(username)
+    clean_role = "admin" if str(role or "").strip().lower() == "admin" else "teacher"
+
+    row: AllowedUser | None = None
+    if uid is not None:
+        res = await session.execute(
+            select(AllowedUser).where(AllowedUser.telegram_user_id == uid)
+        )
+        row = res.scalar_one_or_none()
+    if row is None and norm_un:
+        res = await session.execute(
+            select(AllowedUser).where(AllowedUser.username == norm_un)
+        )
+        row = res.scalar_one_or_none()
+
+    if row is not None:
+        if uid is not None:
+            row.telegram_user_id = uid
+        if norm_un:
+            row.username = norm_un
+        if full_name:
+            row.full_name = full_name.strip()
+        row.role = clean_role
+        row.is_active = True
+        row.expires_at = expires_at
+    else:
+        row = AllowedUser(
+            telegram_user_id=uid,
+            username=norm_un,
+            full_name=(full_name or "").strip() or None,
+            role=clean_role,
+            is_active=True,
+            expires_at=expires_at,
+        )
+        session.add(row)
+
+    await session.flush()
+    await session.refresh(row)
+    return row
+
+
+async def revoke_allowed_user(
+    session: AsyncSession,
+    *,
+    allowed_user_id: int | None = None,
+    telegram_user_id: int | None = None,
+) -> AllowedUser | None:
+    """Deactivate (revoke) an ``AllowedUser`` entry by row PK or ``telegram_user_id``."""
+    row: AllowedUser | None = None
+    if allowed_user_id is not None:
+        res = await session.execute(
+            select(AllowedUser).where(AllowedUser.id == int(allowed_user_id))
+        )
+        row = res.scalar_one_or_none()
+    elif telegram_user_id is not None:
+        res = await session.execute(
+            select(AllowedUser).where(
+                AllowedUser.telegram_user_id == int(telegram_user_id)
+            )
+        )
+        row = res.scalar_one_or_none()
+    if row is None:
+        return None
+    row.is_active = False
+    await session.flush()
+    await session.refresh(row)
+    return row
+
+
+async def list_allowed_users(
+    session: AsyncSession, *, active_only: bool = True
+) -> list[AllowedUser]:
+    """Return whitelisted users ordered newest-first."""
+    stmt = select(AllowedUser)
+    if active_only:
+        stmt = stmt.where(AllowedUser.is_active.is_(True))
+    stmt = stmt.order_by(AllowedUser.created_at.desc(), AllowedUser.id.desc())
+    res = await session.execute(stmt)
+    return list(res.scalars().all())
+
+
+async def get_bot_usage_stats(session: AsyncSession) -> dict[str, int]:
+    """Return high-level counts for the ``/admin`` dashboard."""
+    teachers = int((await session.execute(select(func.count(Teacher.id)))).scalar() or 0)
+    groups = int((await session.execute(select(func.count(StudentGroup.id)))).scalar() or 0)
+    exams = int((await session.execute(select(func.count(Exam.id)))).scalar() or 0)
+    submissions = int(
+        (await session.execute(select(func.count(Submission.id)))).scalar() or 0
+    )
+    allowed = int(
+        (
+            await session.execute(
+                select(func.count(AllowedUser.id)).where(AllowedUser.is_active.is_(True))
+            )
+        ).scalar()
+        or 0
+    )
+    return {
+        "teachers": teachers,
+        "groups": groups,
+        "exams": exams,
+        "submissions": submissions,
+        "allowed_users": allowed,
+    }

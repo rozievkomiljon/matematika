@@ -33,6 +33,7 @@ from aiogram.methods import (
     GetFile,
     SendDocument,
     SendMessage,
+    SendPhoto,
 )
 from aiogram.types import (
     CallbackQuery,
@@ -97,7 +98,7 @@ class RecordingTelegramSession(BaseSession):
             # Guard explicitly as well (Pydantic already rejects ReplyKeyboardMarkup)
             assert not isinstance(method.reply_markup, ReplyKeyboardMarkup)
 
-        if isinstance(method, SendDocument):
+        if isinstance(method, (SendDocument, SendPhoto)):
             if method.parse_mode == ParseMode.HTML or (
                 method.parse_mode is None
                 and bot.default
@@ -118,7 +119,7 @@ class RecordingTelegramSession(BaseSession):
                 file_path="photos/mock_file.jpg",
             )
 
-        if isinstance(method, (SendMessage, EditMessageText, SendDocument)):
+        if isinstance(method, (SendMessage, EditMessageText, SendDocument, SendPhoto)):
             self._msg_seq += 1
             chat_id = int(method.chat_id)
             return Message(
@@ -823,7 +824,7 @@ def test_phase2_compact_caption_compression_and_batch_summary():
     # HTML must be escaped (strict Telegram parse in other tests).
     assert "Karimov &lt;Alisher&gt;" in caption
     assert "⚠️ Bo'sh: 1–15 (15 ta)" in caption
-    assert "❌ Xato: 22 (1 ta)" in caption
+    assert "❌ Xato savollar: 22 (1 ta)" in caption
     # No per-question spam.
     assert "1-savol" not in caption
     assert len(caption) <= 1024

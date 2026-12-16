@@ -421,13 +421,20 @@ async def _test_export_excel(tmp_path):
     assert out.exists()
     wb = openpyxl.load_workbook(str(out))
     ws = wb.active
-    # Check headers
+    # Check headers (clean 100% mode for custom 5-question exam)
     headers = [ws.cell(row=1, column=c).value for c in range(1, 8)]
-    assert "Ism-familiya" in headers
-    assert "Foiz" in headers
+    assert headers == [
+        "O'rin",
+        "Ism-familiya",
+        "Variant",
+        "To'g'ri",
+        "Jami",
+        "Foiz (100%)",
+        "Xato savollar",
+    ]
     # Check data row
     assert ws.cell(row=2, column=2).value == "Test Oquvchi"
-    assert ws.cell(row=2, column=5).value == 60.0  # 3/5*100
+    assert ws.cell(row=2, column=6).value == 60.0  # 3/5*100
 
 
 def test_export_zip(tmp_path):
@@ -688,7 +695,10 @@ async def _test_group_statistics_and_phase7_ux_helpers():
     assert top4[0] == "Karimov Alisher"
 
     menu_texts = [btn.text for row in MAIN_MENU_KEYBOARD.keyboard for btn in row]
-    assert "👥 Mening guruhlarim" in menu_texts
+    assert "📝 Yangi imtihon" in menu_texts
+    assert "📂 Imtihonlarim" in menu_texts
+    assert "👥 Guruhlar" in menu_texts
+    assert "❓ Yordam" in menu_texts
 
     dash_texts = [
         btn.text for row in exam_dashboard_keyboard(1, webapp_url="").inline_keyboard for btn in row
@@ -773,12 +783,13 @@ async def _test_adaptive_rasch_scoring_and_exports(tmp_path):
     assert mid_adapt["weighted_pct"] == 33.33
     assert mid_adapt["grade_level"] == "-"
 
+    # 4-question custom exam routes to Pure 100% Mode in Telegram & Excel (no Rasch/Vaznli/A+)
     text = format_exam_results(exam, subs)
-    assert "Vaznli:" in text
-    assert "A+" in text
-    assert "Eng ko'p xato qilingan savollar (3 ballik):" in text
-    assert "3-savol" in text
-    assert "4-savol" in text
+    assert "Student Top" in text
+    assert "100.0%" in text
+    assert "Vaznli:" not in text
+    assert "A+" not in text
+    assert "Rash" not in text
 
     out_xlsx = tmp_path / "rasch_results.xlsx"
     export_exam_excel(exam, subs, str(out_xlsx))
@@ -786,21 +797,31 @@ async def _test_adaptive_rasch_scoring_and_exports(tmp_path):
     assert "Savollar tahlili" in wb.sheetnames
 
     ws1 = wb.worksheets[0]
-    headers1 = [ws1.cell(row=1, column=c).value for c in range(1, 12)]
-    assert "Vaznli ball (1/2/3)" in headers1
-    assert "Vaznli jami" in headers1
-    assert "Vaznli %" in headers1
-    assert "Daraja (A+/A/...)" in headers1
+    headers1 = [ws1.cell(row=1, column=c).value for c in range(1, ws1.max_column + 1)]
+    assert headers1[:7] == [
+        "O'rin",
+        "Ism-familiya",
+        "Variant",
+        "To'g'ri",
+        "Jami",
+        "Foiz (100%)",
+        "Xato savollar",
+    ]
+    assert not any("Rash" in str(h) or "T-ball" in str(h) or "Daraja" in str(h) for h in headers1)
     assert ws1.cell(row=2, column=2).value == "Student Top"
-    assert ws1.cell(row=2, column=8).value == 9
-    assert ws1.cell(row=2, column=11).value == "A+"
+    assert ws1.cell(row=2, column=4).value == 4
+    assert ws1.cell(row=2, column=6).value == 100.0
 
     ws2 = wb["Savollar tahlili"]
-    assert ws2.cell(row=1, column=1).value == "Savol"
-    assert ws2.cell(row=1, column=2).value == "To'g'ri yechganlar (%)"
-    assert ws2.cell(row=1, column=3).value == "Berilgan ball (1 / 2 / 3)"
-    q_weights = {ws2.cell(row=r, column=1).value: ws2.cell(row=r, column=3).value for r in range(2, 6)}
-    assert q_weights == {"1": 1, "2": 2, "3": 3, "4": 3}
+    assert [ws2.cell(row=1, column=c).value for c in range(1, 6)] == [
+        "Savol",
+        "To'g'ri (%)",
+        "To'g'ri soni",
+        "Xatolik (%)",
+        "Eng ko'p xato",
+    ]
+    q_acc = {ws2.cell(row=r, column=1).value: ws2.cell(row=r, column=2).value for r in range(2, 6)}
+    assert q_acc == {"1": 100.0, "2": 50.0, "3": 25.0, "4": 25.0}
 
 
 def test_cleanup_old_files(tmp_path):
@@ -956,23 +977,24 @@ def test_excel_phase3_ranked_sheet_features(tmp_path):
     assert ws.cell(row=5, column=first_q_col).value == 0
     assert ws.cell(row=5, column=first_q_col).fill.fgColor.rgb == RED_FILL.fgColor.rgb
 
-    # Summary formulas below the ranked table.
+    # Summary formulas below the ranked table (col 4 = To'g'ri, col 6 = Foiz (100%)).
     summary_row = 5 + 2
     assert ws.cell(row=summary_row, column=2).value == "O'rtacha"
-    assert ws.cell(row=summary_row, column=3).value == "=AVERAGE(C2:C5)"
-    assert ws.cell(row=summary_row + 1, column=3).value == "=MAX(C2:C5)"
-    assert ws.cell(row=summary_row + 2, column=3).value == "=MIN(C2:C5)"
+    assert ws.cell(row=summary_row, column=4).value == "=AVERAGE(D2:D5)"
+    assert ws.cell(row=summary_row + 1, column=4).value == "=MAX(D2:D5)"
+    assert ws.cell(row=summary_row + 2, column=4).value == "=MIN(D2:D5)"
+    assert ws.cell(row=summary_row, column=6).value == "=AVERAGE(F2:F5)"
     assert ws.freeze_panes == "C2"
 
     ws2 = wb["Savollar tahlili"]
-    assert ws2.cell(row=1, column=5).value == "Xatolik darajasi (%)"
-    assert ws2.cell(row=1, column=6).value == "Eng ko'p uchraydigan xato"
+    assert ws2.cell(row=1, column=4).value == "Xatolik (%)"
+    assert ws2.cell(row=1, column=5).value == "Eng ko'p xato"
     q2_row = next(
         row for row in range(2, 6) if ws2.cell(row=row, column=1).value == "2"
     )
     assert ws2.cell(row=q2_row, column=2).value == 25.0
-    assert ws2.cell(row=q2_row, column=5).value == 75.0
-    assert ws2.cell(row=q2_row, column=6).value == "C (2 ta)"
+    assert ws2.cell(row=q2_row, column=4).value == 75.0
+    assert ws2.cell(row=q2_row, column=5).value == "C (2 ta)"
     assert ws2.freeze_panes == "A2"
 
 

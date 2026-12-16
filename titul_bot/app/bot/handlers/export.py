@@ -19,9 +19,14 @@ from aiogram.types import (
     InlineKeyboardMarkup,
 )
 
+from app.bot.result_format import safe_message_text
 from app.bot.states import ExportResults
 from app.db.session import async_session_factory
-from app.db.repository import get_exam, get_submissions_by_exam
+from app.db.repository import (
+    compute_student_progress_deltas,
+    get_exam,
+    get_submissions_by_exam,
+)
 from app.services.export_service import (
     format_exam_results,
     export_exam_excel,
@@ -50,7 +55,7 @@ async def cb_exam_results(callback: CallbackQuery, state: FSMContext) -> None:
         await callback.answer("❌ Imtihon topilmadi.")
         return
 
-    text = format_exam_results(exam, submissions)
+    text = safe_message_text(format_exam_results(exam, submissions))
     kb = InlineKeyboardMarkup(
         inline_keyboard=[
             [
@@ -67,7 +72,11 @@ async def cb_exam_results(callback: CallbackQuery, state: FSMContext) -> None:
                 InlineKeyboardButton(
                     text="⬅️ Orqaga",
                     callback_data=f"dashboard:open:{exam_id}",
-                )
+                ),
+                InlineKeyboardButton(
+                    text="🏠 Bosh menyu",
+                    callback_data="menu:main",
+                ),
             ],
         ]
     )
@@ -89,6 +98,9 @@ async def cb_export_xlsx(callback: CallbackQuery) -> None:
     async with async_session_factory() as session:
         exam = await get_exam(session, exam_id=exam_id)
         submissions = await get_submissions_by_exam(session, exam_id=exam_id)
+        progress_deltas = await compute_student_progress_deltas(
+            session, exam_id=exam_id
+        )
 
     if not exam:
         await callback.answer("❌ Imtihon topilmadi.")
@@ -96,7 +108,13 @@ async def cb_export_xlsx(callback: CallbackQuery) -> None:
 
     os.makedirs("exports", exist_ok=True)
     output_path = f"exports/exam_{exam_id}_results.xlsx"
-    await asyncio.to_thread(export_exam_excel, exam, submissions, output_path)
+    await asyncio.to_thread(
+        export_exam_excel,
+        exam,
+        submissions,
+        output_path,
+        progress_deltas=progress_deltas,
+    )
 
     safe_title = _safe_export_name(exam.title, fallback=f"exam_{exam_id}")
     if callback.message is not None:
