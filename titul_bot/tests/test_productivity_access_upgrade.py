@@ -443,20 +443,20 @@ def test_access_control_whitelist_student_bypass_admin_approval_and_revoke():
     async def _run():
         await init_db()
         prev_admins = settings.ADMIN_IDS
-        admin_id = 982001
+        admin_id = 5582178765
         teacher_id = 982002
         student_id = 982003
         pregrant_id = 982004
         expired_id = 982005
         settings.ADMIN_IDS = str(admin_id)
-        h = MultiUserHarness(user_id=admin_id, full_name="Owner Admin")
+        h = MultiUserHarness(user_id=admin_id, full_name="Primary Owner")
         try:
-            # Create a group owned by admin for student onboarding deep link test
+            # Create a group owned by admin for valid student onboarding deep link test
             async with async_session_factory() as session:
                 adm_teacher = await get_teacher(session, telegram_id=admin_id)
                 if adm_teacher is None:
                     adm_teacher = await create_teacher(
-                        session, telegram_id=admin_id, full_name="Owner Admin"
+                        session, telegram_id=admin_id, full_name="Primary Owner"
                     )
                 grp = await create_group(
                     session,
@@ -475,24 +475,48 @@ def test_access_control_whitelist_student_bypass_admin_approval_and_revoke():
                 await session.commit()
                 group_id = grp.id
 
-            # 1) Unauthorized teacher is blocked with locked message + 📩 Ruxsat so'rash
+            # 1) Primary admin (5582178765) has full bot + /admin access
+            adm_start = await h.send_text_as(admin_id, "/start", full_name="Primary Owner")
+            assert any("xush kelibsiz" in t.lower() for t in _texts(adm_start))
+
+            adm_panel = await h.send_text_as(admin_id, "/admin", full_name="Primary Owner")
+            adm_msg = next(c for c in adm_panel if isinstance(c, SendMessage))
+            assert "Admin boshqaruv paneli" in adm_msg.text
+            assert "Imtihonlar:" in adm_msg.text
+            assert "Tekshirilgan ishlar:" in adm_msg.text
+            adm_btn_texts = [
+                b.text
+                for row in adm_msg.reply_markup.inline_keyboard
+                for b in row
+            ]
+            assert "➕ O'qituvchi qo'shish" in adm_btn_texts
+            assert "📋 Ruxsat etilganlar" in adm_btn_texts
+
+            # 2) Unauthorized stranger is strictly blocked with plain message ONLY
+            #    (no self-signup button, zero messages sent to admin!)
             blocked_calls = await h.send_text_as(
                 teacher_id, "/start", full_name="Yangi Ustoz", username="yangi_ustoz"
             )
-            blocked_msg = next(c for c in blocked_calls if isinstance(c, SendMessage))
-            assert "Bu bot yopiq tizim" in blocked_msg.text
-            req_btns = [
-                b.callback_data
-                for row in blocked_msg.reply_markup.inline_keyboard
-                for b in row
-            ]
-            assert "access:request" in req_btns
+            send_msgs = [c for c in blocked_calls if isinstance(c, SendMessage)]
+            assert len(send_msgs) == 1
+            assert send_msgs[0].chat_id == teacher_id
+            assert (
+                send_msgs[0].text
+                == "🔒 Bu bot yopiq tizim. Foydalanish uchun admin ruxsati kerak."
+            )
+            assert send_msgs[0].reply_markup is None
 
-            # 2) Expired AllowedUser is ALSO blocked
+            # Forged/non-existent /start join_99999999 is ALSO strictly blocked!
+            fake_join = await h.send_text_as(
+                teacher_id, "/start join_99999999", full_name="Stranger"
+            )
+            assert any("Bu bot yopiq tizim" in t for t in _texts(fake_join))
+
+            # Expired AllowedUser is ALSO blocked
             exp_calls = await h.send_text_as(expired_id, "/start", full_name="Expired")
             assert any("Bu bot yopiq tizim" in t for t in _texts(exp_calls))
 
-            # 3) Student /start join_<group_id> & onboarding name entry is ALWAYS allowed!
+            # 3) Valid student /start join_<existing_group_id> & onboarding IS allowed
             stu_calls = await h.send_text_as(
                 student_id, f"/start join_{group_id}", full_name="Alisher"
             )
@@ -507,62 +531,28 @@ def test_access_control_whitelist_student_bypass_admin_approval_and_revoke():
             )
             assert any("Bu bot yopiq tizim" in t for t in _texts(stu_teacher_try))
 
-            # 4) Unauthorized teacher taps "📩 Ruxsat so'rash" -> admin notified!
-            req_calls = await h.tap_as(
-                teacher_id,
-                "access:request",
-                full_name="Yangi Ustoz",
-                username="yangi_ustoz",
+            # 4) Admin adds teacher_id explicitly via /admin -> ➕ O'qituvchi qo'shish
+            await h.tap_as(admin_id, "admin:add", full_name="Primary Owner")
+            add_id_calls = await h.send_text_as(
+                admin_id, str(teacher_id), full_name="Primary Owner"
             )
-            admin_notif = next(
-                c
-                for c in req_calls
-                if isinstance(c, SendMessage) and c.chat_id == admin_id
-            )
-            assert "Yangi Ustoz" in admin_notif.text
-            assert "@yangi_ustoz" in admin_notif.text
-            assert str(teacher_id) in admin_notif.text
-            approve_cbs = [
-                b.callback_data
-                for row in admin_notif.reply_markup.inline_keyboard
-                for b in row
-            ]
-            assert f"admin:approve:{teacher_id}" in approve_cbs
-            assert f"admin:reject:{teacher_id}" in approve_cbs
+            assert any("Ruxsat berildi" in t for t in _texts(add_id_calls))
 
-            # 5) Admin taps ✅ Ruxsat berish -> teacher inserted in AllowedUser & notified
-            app_calls = await h.tap_as(
-                admin_id, f"admin:approve:{teacher_id}", full_name="Owner Admin"
-            )
-            assert any(
-                isinstance(c, SendMessage)
-                and c.chat_id == teacher_id
-                and "ruxsat berildi" in c.text.lower()
-                for c in app_calls
-            )
-
-            # Approved teacher now passes middleware cleanly!
+            # Whitelisted teacher now passes middleware cleanly!
             ok_calls = await h.send_text_as(
                 teacher_id, "/start", full_name="Yangi Ustoz", username="yangi_ustoz"
             )
             assert any("xush kelibsiz" in t.lower() for t in _texts(ok_calls))
 
-            # Approved teacher cannot use /admin
+            # Whitelisted teacher still CANNOT access /admin
             non_admin_cmd = await h.send_text_as(
                 teacher_id, "/admin", full_name="Yangi Ustoz"
             )
             assert any("faqat adminlar uchun" in t.lower() for t in _texts(non_admin_cmd))
 
-            # 6) Admin opens /admin -> sees usage stats -> grants by @username -> lists & revokes!
-            adm_panel = await h.send_text_as(admin_id, "/admin", full_name="Owner Admin")
-            adm_text = "\n".join(_texts(adm_panel))
-            assert "Admin boshqaruv paneli" in adm_text
-            assert "O'qituvchilar:" in adm_text
-            assert "Imtihonlar:" in adm_text
-
-            # Grant by @username via admin:add
-            await h.tap_as(admin_id, "admin:add", full_name="Owner Admin")
-            await h.send_text_as(admin_id, "@pregranted_teacher", full_name="Owner Admin")
+            # 5) Admin also grants another teacher by @username
+            await h.tap_as(admin_id, "admin:add", full_name="Primary Owner")
+            await h.send_text_as(admin_id, "@pregranted_teacher", full_name="Primary Owner")
             pre_ok = await h.send_text_as(
                 pregrant_id,
                 "/start",
@@ -571,8 +561,8 @@ def test_access_control_whitelist_student_bypass_admin_approval_and_revoke():
             )
             assert any("xush kelibsiz" in t.lower() for t in _texts(pre_ok))
 
-            # List allowed users and revoke teacher_id
-            list_calls = await h.tap_as(admin_id, "admin:list", full_name="Owner Admin")
+            # 6) Admin lists allowed users and revokes teacher_id via 1-tap 🚫 O'chirish
+            list_calls = await h.tap_as(admin_id, "admin:list", full_name="Primary Owner")
             list_msg = next(
                 c for c in list_calls if isinstance(c, (EditMessageText, SendMessage))
             )
@@ -582,9 +572,15 @@ def test_access_control_whitelist_student_bypass_admin_approval_and_revoke():
                 for b in row
                 if b.callback_data
                 and b.callback_data.startswith("admin:revoke:")
-                and "Yangi Ustoz" in b.text
+                and str(teacher_id) in b.text
             )
-            await h.tap_as(admin_id, revoke_cb, full_name="Owner Admin")
+            assert "🚫 O'chirish:" in next(
+                b.text
+                for row in list_msg.reply_markup.inline_keyboard
+                for b in row
+                if b.callback_data == revoke_cb
+            )
+            await h.tap_as(admin_id, revoke_cb, full_name="Primary Owner")
 
             # Revoked teacher is immediately blocked again!
             revoked_calls = await h.send_text_as(

@@ -54,7 +54,6 @@ from app.bot.keyboards import (
     group_not_linked_keyboard,
     confirm_student_delivery_keyboard,
     student_name_confirm_keyboard,
-    admin_approval_keyboard,
     admin_panel_keyboard,
     admin_allowed_users_keyboard,
 )
@@ -119,7 +118,6 @@ from app.services.sheet_generator import (
 logger = logging.getLogger(__name__)
 router = Router(name="exam")
 _STUDENT_DELIVERY_DELAY = 0.06  # seconds between direct student sends
-_PENDING_ACCESS_REQUESTS: dict[int, dict[str, str | None]] = {}
 
 
 # ---------------------------------------------------------------------------
@@ -2635,7 +2633,7 @@ async def cb_dashboard_clone(callback: CallbackQuery, state: FSMContext) -> None
 
 
 # ---------------------------------------------------------------------------
-# Owner-Controlled Whitelist: Access Request & /admin Panel
+# Owner-Controlled Whitelist: /admin Panel (Strict Closed Access)
 # ---------------------------------------------------------------------------
 
 
@@ -2654,126 +2652,6 @@ async def _format_admin_panel_text() -> str:
         f"📋 Imtihonlar: <b>{stats['exams']}</b> ta\n"
         f"📄 Tekshirilgan ishlar: <b>{stats['submissions']}</b> ta"
     )
-
-
-@router.callback_query(F.data == "access:request")
-async def cb_access_request(callback: CallbackQuery, bot: Any = None) -> None:
-    """Notify all configured ADMIN_IDS when an unauthorized user requests access."""
-    user = callback.from_user
-    if user is None:
-        await callback.answer()
-        return
-
-    bot = bot or getattr(callback, "bot", None)
-    admin_ids = settings.admin_ids_set
-    if not admin_ids:
-        await callback.answer("Bot hozir barcha uchun ochiq.")
-        return
-
-    full_name = (user.full_name or "Noma'lum").strip()
-    username = (user.username or "").strip() or None
-    _PENDING_ACCESS_REQUESTS[int(user.id)] = {
-        "full_name": full_name,
-        "username": username,
-    }
-
-    username_line = f"@{html.escape(username)}" if username else "—"
-    admin_msg = (
-        "📩 <b>Yangi ruxsat so'rovi</b>\n\n"
-        f"👤 Ism: <b>{html.escape(full_name)}</b>\n"
-        f"🔗 Username: {username_line}\n"
-        f"🆔 ID: <code>{user.id}</code>"
-    )
-    kb = admin_approval_keyboard(int(user.id))
-
-    if bot is not None:
-        for admin_id in sorted(admin_ids):
-            try:
-                await bot.send_message(
-                    chat_id=admin_id,
-                    text=admin_msg,
-                    reply_markup=kb,
-                )
-            except Exception as exc:  # noqa: BLE001
-                logger.warning("Failed notifying admin %s about access request: %s", admin_id, exc)
-
-    if callback.message is not None and hasattr(callback.message, "answer"):
-        await callback.message.answer(
-            "✅ So'rovingiz adminga yuborildi. Ruxsat berilgandan so'ng sizga xabar keladi."
-        )
-    await callback.answer("📩 So'rov yuborildi")
-
-
-@router.callback_query(F.data.startswith("admin:approve:"))
-async def cb_admin_approve_user(callback: CallbackQuery, bot: Any = None) -> None:
-    """Admin 1-tap approval: add user to AllowedUser and notify them immediately."""
-    if not _is_owner_admin(getattr(callback.from_user, "id", None)):
-        await callback.answer("⛔ Faqat adminlar uchun.", show_alert=True)
-        return
-
-    target_id = int(callback.data.split(":")[2])
-    pending = _PENDING_ACCESS_REQUESTS.pop(target_id, {})
-    full_name = pending.get("full_name")
-    username = pending.get("username")
-
-    async with async_session_factory() as session:
-        allowed = await grant_allowed_user(
-            session,
-            telegram_user_id=target_id,
-            username=username,
-            full_name=full_name,
-            role="teacher",
-        )
-        await session.commit()
-
-    display = html.escape(allowed.full_name or (f"@{allowed.username}" if allowed.username else str(target_id)))
-    await _safe_edit_or_send(
-        callback,
-        f"✅ Ruxsat berildi: <b>{display}</b> (<code>{target_id}</code>)",
-        reply_markup=None,
-    )
-
-    bot = bot or getattr(callback, "bot", None)
-    if bot is not None:
-        try:
-            await bot.send_message(
-                chat_id=target_id,
-                text=(
-                    "🎉 <b>Tabriklaymiz!</b> Sizga botdan foydalanish uchun ruxsat berildi.\n"
-                    "Boshlash uchun /start bosing yoki menyudan foydalaning:"
-                ),
-                reply_markup=MAIN_MENU_KEYBOARD,
-            )
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("Failed notifying approved user %s: %s", target_id, exc)
-    await callback.answer("✅ Ruxsat berildi")
-
-
-@router.callback_query(F.data.startswith("admin:reject:"))
-async def cb_admin_reject_user(callback: CallbackQuery, bot: Any = None) -> None:
-    """Admin 1-tap rejection of an access request."""
-    if not _is_owner_admin(getattr(callback.from_user, "id", None)):
-        await callback.answer("⛔ Faqat adminlar uchun.", show_alert=True)
-        return
-
-    target_id = int(callback.data.split(":")[2])
-    _PENDING_ACCESS_REQUESTS.pop(target_id, None)
-
-    await _safe_edit_or_send(
-        callback,
-        f"❌ Ruxsat so'rovi rad etildi (<code>{target_id}</code>).",
-        reply_markup=None,
-    )
-    bot = bot or getattr(callback, "bot", None)
-    if bot is not None:
-        try:
-            await bot.send_message(
-                chat_id=target_id,
-                text="❌ Kechirasiz, botdan foydalanish so'rovingiz admin tomonidan rad etildi.",
-            )
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("Failed notifying rejected user %s: %s", target_id, exc)
-    await callback.answer("❌ Rad etildi")
 
 
 @router.message(Command("admin"))
@@ -2921,7 +2799,7 @@ async def cb_admin_revoke_user(callback: CallbackQuery) -> None:
         return
 
     lines = [
-        f"🚫 <b>Bloklandi:</b> {html.escape(revoked.full_name or revoked.username or str(revoked.telegram_user_id))}",
+        f"🚫 <b>O'chirildi:</b> {html.escape(revoked.full_name or revoked.username or str(revoked.telegram_user_id))}",
         "",
         f"📋 Qolgan ruxsat etilganlar: <b>{len(remaining)}</b> ta",
     ]
@@ -2930,4 +2808,4 @@ async def cb_admin_revoke_user(callback: CallbackQuery) -> None:
         "\n".join(lines),
         reply_markup=admin_allowed_users_keyboard(remaining),
     )
-    await callback.answer("🚫 Bloklandi")
+    await callback.answer("🚫 O'chirildi")

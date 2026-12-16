@@ -1078,31 +1078,13 @@ def regrade_offer_keyboard(exam_id: int, submission_count: int) -> InlineKeyboar
 # ---------------------------------------------------------------------------
 
 
-def admin_approval_keyboard(target_user_id: int) -> InlineKeyboardMarkup:
-    """1-tap approve / reject buttons sent to admins on a new access request."""
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
-            [
-                InlineKeyboardButton(
-                    text="✅ Ruxsat berish",
-                    callback_data=f"admin:approve:{target_user_id}",
-                ),
-                InlineKeyboardButton(
-                    text="❌ Rad etish",
-                    callback_data=f"admin:reject:{target_user_id}",
-                ),
-            ]
-        ]
-    )
-
-
 def admin_panel_keyboard() -> InlineKeyboardMarkup:
     """Main ``/admin`` owner control panel actions."""
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
                 InlineKeyboardButton(
-                    text="➕ Ruxsat berish",
+                    text="➕ O'qituvchi qo'shish",
                     callback_data="admin:add",
                 ),
                 InlineKeyboardButton(
@@ -1125,7 +1107,7 @@ def admin_panel_keyboard() -> InlineKeyboardMarkup:
 
 
 def admin_allowed_users_keyboard(users: list) -> InlineKeyboardMarkup:
-    """List of active whitelisted users with 1-tap revoke/block buttons."""
+    """List of active whitelisted teachers with 1-tap remove buttons."""
     rows: list[list[InlineKeyboardButton]] = []
     for u in users[:25]:
         label_parts = []
@@ -1139,14 +1121,14 @@ def admin_allowed_users_keyboard(users: list) -> InlineKeyboardMarkup:
         rows.append(
             [
                 InlineKeyboardButton(
-                    text=f"🚫 Bloklash: {label[:32]}",
+                    text=f"🚫 O'chirish: {label[:32]}",
                     callback_data=f"admin:revoke:{u.id}",
                 )
             ]
         )
     rows.append(
         [
-            InlineKeyboardButton(text="➕ Ruxsat berish", callback_data="admin:add"),
+            InlineKeyboardButton(text="➕ O'qituvchi qo'shish", callback_data="admin:add"),
             InlineKeyboardButton(text="⬅️ Admin panel", callback_data="admin:panel"),
         ]
     )
