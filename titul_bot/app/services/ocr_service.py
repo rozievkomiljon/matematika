@@ -665,16 +665,16 @@ class OpenAICompatibleVisionOCR:
             "variant": None,
             "variant_confidence": 0.0,
         }
+        header_prompt = (
+            "Read the top header of this Uzbek math exam answer sheet (BMB / Milliy Sertifikat). "
+            "Extract the handwritten student full name (ISM VA FAMILIYA) and the exam variant "
+            "number (e.g. 'Variant: 1', 'Variant: 2', '1-variant', '2-variant').\n"
+            'Return ONLY strict JSON: {"student_name": "...", "name_confidence": 0.0-1.0, '
+            '"variant": "1"|"2"|"3"|"4"|null, "variant_confidence": 0.0-1.0}. '
+            'Use "" / null if not visible.'
+        )
         if header_bytes:
             header_b64 = base64.b64encode(header_bytes).decode("ascii")
-            header_prompt = (
-                "Read the top header of this Uzbek math exam answer sheet (BMB / Milliy Sertifikat). "
-                "Extract the handwritten student full name (ISM VA FAMILIYA) and the exam variant "
-                "number (e.g. 'Variant: 1', 'Variant: 2', '1-variant', '2-variant').\n"
-                'Return ONLY strict JSON: {"student_name": "...", "name_confidence": 0.0-1.0, '
-                '"variant": "1"|"2"|"3"|"4"|null, "variant_confidence": 0.0-1.0}. '
-                'Use "" / null if not visible.'
-            )
             header_res = await self._vision_json(
                 header_b64,
                 header_prompt,
@@ -682,6 +682,39 @@ class OpenAICompatibleVisionOCR:
                 mime_type="image/jpeg",
                 max_tokens=256,
             )
+
+        # Fallback retry if student_name is empty (e.g., unusual top desk margin)
+        if not str(header_res.get("student_name") or "").strip() and image_bgr is not None:
+            ih, iw = image_bgr.shape[:2]
+            wider = image_bgr[0 : max(1, int(ih * 0.46)), 0:iw]
+            if wider.size > 0:
+                if wider.shape[1] > 1600:
+                    sc = 1600.0 / float(wider.shape[1])
+                    wider = cv2.resize(
+                        wider,
+                        (1600, max(1, int(round(wider.shape[0] * sc)))),
+                        interpolation=cv2.INTER_AREA,
+                    )
+                ok_w, buf_w = cv2.imencode(
+                    ".jpg", wider, [int(cv2.IMWRITE_JPEG_QUALITY), 92]
+                )
+                if ok_w:
+                    wider_b64 = base64.b64encode(buf_w.tobytes()).decode("ascii")
+                    retry_res = await self._vision_json(
+                        wider_b64,
+                        header_prompt,
+                        dict(header_res),
+                        mime_type="image/jpeg",
+                        max_tokens=256,
+                    )
+                    if str(retry_res.get("student_name") or "").strip():
+                        header_res["student_name"] = retry_res["student_name"]
+                        header_res["name_confidence"] = retry_res.get("name_confidence", 0.8)
+                    if not parse_variant_label(header_res.get("variant")) and parse_variant_label(
+                        retry_res.get("variant")
+                    ):
+                        header_res["variant"] = retry_res["variant"]
+                        header_res["variant_confidence"] = retry_res.get("variant_confidence", 0.8)
 
         # --- Pass 2: Closed MCQ Left + Right high-res halves ----------------
         mcq_res: dict[str, Any] = {}
@@ -716,8 +749,9 @@ class OpenAICompatibleVisionOCR:
             open_b64 = base64.b64encode(regions["open"]).decode("ascii")
             open_desc = json.dumps(open_labels, ensure_ascii=False)
             open_prompt = (
-                "You are reading the handwritten open-ended math answers section at the bottom "
-                "of an Uzbek math exam sheet.\n"
+                "You are reading the handwritten open-ended math answers table "
+                "(OCHIQ TURDAGI TOPSHIRIQLAR) of an Uzbek math exam sheet. "
+                "Ignore any multiple-choice bubble rows above the open-ended table.\n"
                 f"Expected open question labels: {open_desc}.\n"
                 "Read each handwritten math answer faithfully, preserving exact mathematical notation:\n"
                 "- Intervals with semicolons and exact brackets: [1; 3), (0; 5], [-1; 4), (-oo; 2]\n"

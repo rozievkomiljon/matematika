@@ -58,12 +58,14 @@ from app.db.session import async_session_factory
 from app.db.repository import (
     approve_submission,
     compute_student_progress_deltas,
+    create_teacher,
     find_duplicate_submission,
     get_exam,
     get_exam_answer_key,
     get_exams_by_teacher,
     get_group,
     get_submissions_by_exam,
+    get_submission_for_teacher,
     get_teacher,
     create_submission,
     update_submission_name_or_score,
@@ -419,6 +421,22 @@ async def _finish_submission_edit(
 # ---------------------------------------------------------------------------
 
 
+async def _actor_teacher_id(target: Message | CallbackQuery) -> int | None:
+    user = getattr(target, "from_user", None)
+    if user is None:
+        return None
+    async with async_session_factory() as session:
+        teacher = await get_teacher(session, telegram_id=int(user.id))
+        if teacher is None:
+            teacher = await create_teacher(
+                session,
+                telegram_id=int(user.id),
+                full_name=getattr(user, "full_name", "") or "",
+            )
+            await session.commit()
+        return int(teacher.id)
+
+
 async def _resolve_active_exam_id(
     message: Message,
     state: FSMContext | None,
@@ -589,9 +607,20 @@ async def _grade_image_bgr(
         if qr and qr.get("exam_id"):
             detected_exam_id = int(qr["exam_id"])
 
-        # 3. Get template map + roster
+        # 3. Get template map + roster (enforce same teacher ownership)
         async with async_session_factory() as session:
-            exam = await get_exam(session, exam_id=detected_exam_id)
+            qr_exam = await get_exam(
+                session,
+                exam_id=detected_exam_id,
+                teacher_id=int(exam.teacher_id),
+            )
+            if not qr_exam:
+                if notify_errors_to is not None:
+                    await notify_errors_to.answer(
+                        "⛔ Bu titul varaq boshqa o'qituvchining imtihoniga tegishli."
+                    )
+                return None
+            exam = qr_exam
             group = (
                 await get_group(session, group_id=exam.group_id)
                 if exam and exam.group_id
@@ -822,9 +851,9 @@ async def _grade_image_bgr(
             hasattr(provider, "extract_header_variant_with_confidence")
             or hasattr(provider, "extract_header_variant")
         ):
-            # Lock 2: tight cropped external header strip OCR
+            # Lock 2: cropped external header strip OCR (0..36% covers BMB layouts)
             ext_header_crop = await asyncio.to_thread(
-                crop_external_header_variant, warped
+                crop_external_header_variant, warped, top_ratio=0.36
             )
             if ext_header_crop:
                 try:
@@ -1048,11 +1077,12 @@ async def _process_single_photo_impl(
         )
         return None
 
+    teacher_id = await _actor_teacher_id(message)
     if state is not None:
         await state.update_data(active_exam_id=int(exam_id), scan_exam_id=int(exam_id))
 
     async with async_session_factory() as session:
-        exam = await get_exam(session, exam_id=exam_id)
+        exam = await get_exam(session, exam_id=exam_id, teacher_id=teacher_id)
     if not exam:
         await message.answer("❌ Imtihon topilmadi.")
         return None
@@ -1276,11 +1306,12 @@ async def _process_pdf_document(
         )
         return
 
+    teacher_id = await _actor_teacher_id(message)
     if state is not None:
         await state.update_data(active_exam_id=int(exam_id), scan_exam_id=int(exam_id))
 
     async with async_session_factory() as session:
-        exam = await get_exam(session, exam_id=exam_id)
+        exam = await get_exam(session, exam_id=exam_id, teacher_id=teacher_id)
     if not exam:
         await message.answer("❌ Imtihon topilmadi.")
         return
@@ -1539,12 +1570,15 @@ async def _apply_submission_rename(
 @router.callback_query(F.data.startswith("sub:rename:"))
 async def cb_sub_rename(callback: CallbackQuery, state: FSMContext) -> None:
     submission_id = int(callback.data.split(":")[2])
+    teacher_id = await _actor_teacher_id(callback)
     async with async_session_factory() as session:
-        submission = await get_submission(session, submission_id=submission_id)
+        submission = await get_submission_for_teacher(
+            session, submission_id=submission_id, teacher_id=teacher_id
+        )
         if not submission:
             await callback.answer("❌ Ish topilmadi.")
             return
-        exam = await get_exam(session, exam_id=submission.exam_id)
+        exam = await get_exam(session, exam_id=submission.exam_id, teacher_id=teacher_id)
         group = (
             await get_group(session, group_id=exam.group_id)
             if exam and exam.group_id
@@ -1596,6 +1630,14 @@ async def cb_sub_pickname(callback: CallbackQuery, state: FSMContext) -> None:
     parts = callback.data.split(":")
     submission_id = int(parts[2])
     idx = int(parts[3])
+    teacher_id = await _actor_teacher_id(callback)
+    async with async_session_factory() as session:
+        sub = await get_submission_for_teacher(
+            session, submission_id=submission_id, teacher_id=teacher_id
+        )
+    if not sub:
+        await callback.answer("❌ Ish topilmadi.")
+        return
     data = await state.get_data()
     suggestions = data.get("rename_suggestions") or []
     if idx < 0 or idx >= len(suggestions):
@@ -1603,9 +1645,7 @@ async def cb_sub_pickname(callback: CallbackQuery, state: FSMContext) -> None:
         return
     chosen_name = suggestions[idx]
     await _apply_submission_rename(callback.message, submission_id, chosen_name)
-    async with async_session_factory() as session:
-        sub = await get_submission(session, submission_id=submission_id)
-    await _finish_submission_edit(state, fallback_exam_id=sub.exam_id if sub else None)
+    await _finish_submission_edit(state, fallback_exam_id=sub.exam_id)
     await callback.answer("✅ Ism tanlandi")
 
 
@@ -1617,10 +1657,17 @@ async def process_new_name(message: Message, state: FSMContext) -> None:
     if not new_name or not submission_id:
         await message.answer("Iltimos, ism-familiyani kiriting:")
         return
-    await _apply_submission_rename(message, int(submission_id), new_name)
+    teacher_id = await _actor_teacher_id(message)
     async with async_session_factory() as session:
-        sub = await get_submission(session, submission_id=int(submission_id))
-    await _finish_submission_edit(state, fallback_exam_id=sub.exam_id if sub else None)
+        sub = await get_submission_for_teacher(
+            session, submission_id=int(submission_id), teacher_id=teacher_id
+        )
+    if not sub:
+        await message.answer("❌ Ish topilmadi.")
+        await _finish_submission_edit(state)
+        return
+    await _apply_submission_rename(message, int(submission_id), new_name)
+    await _finish_submission_edit(state, fallback_exam_id=sub.exam_id)
 
 
 @router.callback_query(F.data.startswith("sub:cancel_edit:"))
@@ -1633,8 +1680,11 @@ async def cb_sub_cancel_edit(callback: CallbackQuery, state: FSMContext) -> None
 @router.callback_query(F.data.startswith("sub:score:"))
 async def cb_sub_score(callback: CallbackQuery, state: FSMContext) -> None:
     submission_id = int(callback.data.split(":")[2])
+    teacher_id = await _actor_teacher_id(callback)
     async with async_session_factory() as session:
-        submission = await get_submission(session, submission_id=submission_id)
+        submission = await get_submission_for_teacher(
+            session, submission_id=submission_id, teacher_id=teacher_id
+        )
     if not submission:
         await callback.answer("❌ Ish topilmadi.")
         return
@@ -1675,8 +1725,15 @@ async def cb_sub_fix_question(callback: CallbackQuery, state: FSMContext) -> Non
     parts = callback.data.split(":", 3)
     submission_id = int(parts[2])
     question = parts[3]
+    teacher_id = await _actor_teacher_id(callback)
 
     async with async_session_factory() as session:
+        owned = await get_submission_for_teacher(
+            session, submission_id=submission_id, teacher_id=teacher_id
+        )
+        if not owned:
+            await callback.answer("❌ Ish topilmadi.")
+            return
         submission = await override_submission_question(
             session, submission_id=submission_id, question=question
         )
@@ -1793,8 +1850,11 @@ def _build_fix_items(submission: Any, answer_key: dict | None) -> list[dict]:
 async def _get_submission_or_answer(
     callback: CallbackQuery, submission_id: int
 ) -> Any | None:
+    teacher_id = await _actor_teacher_id(callback)
     async with async_session_factory() as session:
-        submission = await get_submission(session, submission_id=submission_id)
+        submission = await get_submission_for_teacher(
+            session, submission_id=submission_id, teacher_id=teacher_id
+        )
     if not submission:
         await callback.answer("❌ Ish topilmadi.")
     return submission
@@ -1873,15 +1933,22 @@ async def _refresh_submission_card(
 async def cb_sub_switch_variant(callback: CallbackQuery, state: FSMContext) -> None:
     """1-tap variant toggle (V1 <-> V2): switch variant, regrade, update DB & refresh card."""
     submission_id = int(callback.data.split(":")[2])
+    teacher_id = await _actor_teacher_id(callback)
 
     async with async_session_factory() as session:
+        owned = await get_submission_for_teacher(
+            session, submission_id=submission_id, teacher_id=teacher_id
+        )
+        if not owned:
+            await callback.answer("❌ Ish topilmadi.")
+            return
         updated = await switch_submission_variant(
             session, submission_id=submission_id
         )
         if not updated:
             await callback.answer("❌ Ish topilmadi.")
             return
-        exam = await get_exam(session, exam_id=updated.exam_id)
+        exam = await get_exam(session, exam_id=updated.exam_id, teacher_id=teacher_id)
         available_variants = exam.available_variants if exam else ["1", "2"]
         await session.commit()
 
@@ -1904,11 +1971,14 @@ async def cb_sub_fix_menu(callback: CallbackQuery, state: FSMContext) -> None:
     parts = callback.data.split(":")
     submission_id = int(parts[2])
     page = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else 0
+    teacher_id = await _actor_teacher_id(callback)
 
     async with async_session_factory() as session:
-        submission = await get_submission(session, submission_id=submission_id)
+        submission = await get_submission_for_teacher(
+            session, submission_id=submission_id, teacher_id=teacher_id
+        )
         exam = (
-            await get_exam(session, exam_id=submission.exam_id)
+            await get_exam(session, exam_id=submission.exam_id, teacher_id=teacher_id)
             if submission
             else None
         )
@@ -1941,11 +2011,14 @@ async def cb_sub_question(callback: CallbackQuery, state: FSMContext) -> None:
     parts = callback.data.split(":", 3)
     submission_id = int(parts[2])
     question = parts[3]
+    teacher_id = await _actor_teacher_id(callback)
 
     async with async_session_factory() as session:
-        submission = await get_submission(session, submission_id=submission_id)
+        submission = await get_submission_for_teacher(
+            session, submission_id=submission_id, teacher_id=teacher_id
+        )
         exam = (
-            await get_exam(session, exam_id=submission.exam_id)
+            await get_exam(session, exam_id=submission.exam_id, teacher_id=teacher_id)
             if submission
             else None
         )
@@ -1991,9 +2064,12 @@ async def cb_sub_toggle(callback: CallbackQuery, state: FSMContext) -> None:
     parts = callback.data.split(":", 3)
     submission_id = int(parts[2])
     question = parts[3]
+    teacher_id = await _actor_teacher_id(callback)
 
     async with async_session_factory() as session:
-        submission = await get_submission(session, submission_id=submission_id)
+        submission = await get_submission_for_teacher(
+            session, submission_id=submission_id, teacher_id=teacher_id
+        )
         if not submission:
             await callback.answer("❌ Ish topilmadi.")
             return
@@ -2080,7 +2156,15 @@ async def process_new_answer(message: Message, state: FSMContext) -> None:
         await message.answer("Iltimos, javobni kiriting:")
         return
 
+    teacher_id = await _actor_teacher_id(message)
     async with async_session_factory() as session:
+        owned = await get_submission_for_teacher(
+            session, submission_id=int(submission_id), teacher_id=teacher_id
+        )
+        if not owned:
+            await message.answer("❌ Ish topilmadi.")
+            await _finish_submission_edit(state)
+            return
         submission = await update_submission_question(
             session,
             submission_id=int(submission_id),
@@ -2106,8 +2190,11 @@ async def process_new_answer(message: Message, state: FSMContext) -> None:
 
 async def _ask_delete(callback: CallbackQuery) -> None:
     submission_id = int(callback.data.split(":")[2])
+    teacher_id = await _actor_teacher_id(callback)
     async with async_session_factory() as session:
-        submission = await get_submission(session, submission_id=submission_id)
+        submission = await get_submission_for_teacher(
+            session, submission_id=submission_id, teacher_id=teacher_id
+        )
     if not submission:
         await callback.answer("❌ Ish topilmadi.")
         return
@@ -2134,8 +2221,11 @@ async def cb_sub_delete_legacy(callback: CallbackQuery) -> None:
 @router.callback_query(F.data.startswith("sub:delok:"))
 async def cb_sub_delete_confirm(callback: CallbackQuery) -> None:
     submission_id = int(callback.data.split(":")[2])
+    teacher_id = await _actor_teacher_id(callback)
     async with async_session_factory() as session:
-        submission = await get_submission(session, submission_id=submission_id)
+        submission = await get_submission_for_teacher(
+            session, submission_id=submission_id, teacher_id=teacher_id
+        )
         if not submission:
             await callback.answer("❌ Ish topilmadi.")
             return
@@ -2157,10 +2247,15 @@ async def cb_sub_dup_replace(callback: CallbackQuery, state: FSMContext) -> None
     parts = callback.data.split(":")
     old_id = int(parts[2])
     new_id = int(parts[3])
+    teacher_id = await _actor_teacher_id(callback)
 
     async with async_session_factory() as session:
-        old_sub = await get_submission(session, submission_id=old_id)
-        new_sub = await get_submission(session, submission_id=new_id)
+        old_sub = await get_submission_for_teacher(
+            session, submission_id=old_id, teacher_id=teacher_id
+        )
+        new_sub = await get_submission_for_teacher(
+            session, submission_id=new_id, teacher_id=teacher_id
+        )
         if old_sub is not None:
             old_path = old_sub.annotated_image_path
             new_path = new_sub.annotated_image_path if new_sub else ""
@@ -2190,8 +2285,11 @@ async def cb_sub_dup_replace(callback: CallbackQuery, state: FSMContext) -> None
 async def cb_sub_dup_drop_new(callback: CallbackQuery) -> None:
     """Delete the newly scanned duplicate sheet and keep the older submission."""
     new_id = int(callback.data.split(":")[2])
+    teacher_id = await _actor_teacher_id(callback)
     async with async_session_factory() as session:
-        new_sub = await get_submission(session, submission_id=new_id)
+        new_sub = await get_submission_for_teacher(
+            session, submission_id=new_id, teacher_id=teacher_id
+        )
         if not new_sub:
             await callback.answer("❌ Ish topilmadi.")
             return
@@ -2274,6 +2372,12 @@ async def _send_review_card(
 @router.callback_query(F.data.startswith("review:start:"))
 async def cb_review_start(callback: CallbackQuery, state: FSMContext) -> None:
     exam_id = int(callback.data.split(":")[2])
+    teacher_id = await _actor_teacher_id(callback)
+    async with async_session_factory() as session:
+        exam = await get_exam(session, exam_id=exam_id, teacher_id=teacher_id)
+    if not exam:
+        await callback.answer("❌ Imtihon topilmadi.")
+        return
     await state.set_state(None)
     await state.update_data(
         active_exam_id=exam_id,
@@ -2291,6 +2395,12 @@ async def cb_review_go(callback: CallbackQuery, state: FSMContext) -> None:
     parts = callback.data.split(":")
     exam_id = int(parts[2])
     index = int(parts[3]) if len(parts) > 3 and parts[3].lstrip("-").isdigit() else 0
+    teacher_id = await _actor_teacher_id(callback)
+    async with async_session_factory() as session:
+        exam = await get_exam(session, exam_id=exam_id, teacher_id=teacher_id)
+    if not exam:
+        await callback.answer("❌ Imtihon topilmadi.")
+        return
     await state.set_state(None)
     await state.update_data(
         active_exam_id=exam_id,
@@ -2310,8 +2420,15 @@ async def cb_review_approve(callback: CallbackQuery, state: FSMContext) -> None:
     exam_id = int(parts[2])
     submission_id = int(parts[3])
     index = int(parts[4]) if len(parts) > 4 and parts[4].isdigit() else 0
+    teacher_id = await _actor_teacher_id(callback)
 
     async with async_session_factory() as session:
+        owned = await get_submission_for_teacher(
+            session, submission_id=submission_id, teacher_id=teacher_id
+        )
+        if not owned:
+            await callback.answer("❌ Ish topilmadi.")
+            return
         approved = await approve_submission(session, submission_id=submission_id)
         await session.commit()
         remaining = await get_review_queue(session, exam_id=exam_id)
@@ -2377,7 +2494,15 @@ async def process_new_score(message: Message, state: FSMContext) -> None:
         await message.answer("Iltimos, raqam kiriting:")
         return
 
+    teacher_id = await _actor_teacher_id(message)
     async with async_session_factory() as session:
+        owned = await get_submission_for_teacher(
+            session, submission_id=int(submission_id), teacher_id=teacher_id
+        )
+        if not owned:
+            await message.answer("❌ Ish topilmadi.")
+            await _finish_submission_edit(state)
+            return
         submission = await update_submission_name_or_score(
             session, submission_id=int(submission_id), score=new_score
         )

@@ -456,12 +456,14 @@ def is_aruco_sheet_present(image_bgr: np.ndarray) -> bool:
 def warp_document_fallback(image_bgr: np.ndarray) -> np.ndarray:
     """Perspective-warp an external (non-ArUco) full-page document or enhance it.
 
-    1. Only perspective-warps to a 4-corner contour when its area is at least
-       65% (``>= 0.65 * img_area``) of the image AND its bounding box spans near
-       the full page (``>= 72%`` of width and height) so inner tables (e.g.
-       ``36a-45b``) are never cropped out of the page.
-    2. Otherwise keeps the FULL original image intact with gentle LAB CLAHE
-       contrast enhancement so the header and all questions remain visible.
+    1. Inspects the outer 3% border against the center brightness: if the image is
+       already a white full-page scan (no desk/table margin), skips paper
+       cropping so inner bordered tables are never mistakenly cropped.
+    2. Otherwise detects the white paper quad against the desk background using
+       adaptive bright-paper thresholding, Otsu, and Canny edges with an
+       orientation-independent aspect-ratio check (``1.15 <= max/min <= 1.75``)
+       and perspective-warps to the clean A4 sheet.
+    3. Falls back to gentle LAB CLAHE enhancement when no clean quad is found.
     """
     if image_bgr is None or image_bgr.size == 0:
         raise SheetDetectionError(
@@ -472,36 +474,64 @@ def warp_document_fallback(image_bgr: np.ndarray) -> np.ndarray:
     h, w = image_bgr.shape[:2]
     img_area = float(h * w)
     gray = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2GRAY)
-    blurred = cv2.GaussianBlur(gray, (5, 5), 0)
 
-    # Combine Canny edges + Otsu threshold to detect outer page boundaries
-    edges = cv2.Canny(blurred, 50, 150)
-    edges = cv2.dilate(edges, np.ones((3, 3), np.uint8), iterations=1)
-    _, thresh = cv2.threshold(blurred, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    # Distinguish a photographed paper-on-desk from a clean full-bleed scan.
+    bh_m = max(4, int(h * 0.03))
+    bw_m = max(4, int(w * 0.03))
+    border_px = np.concatenate(
+        [
+            gray[:bh_m, :].ravel(),
+            gray[-bh_m:, :].ravel(),
+            gray[:, :bw_m].ravel(),
+            gray[:, -bw_m:].ravel(),
+        ]
+    )
+    center_px = gray[int(h * 0.25) : int(h * 0.75), int(w * 0.25) : int(w * 0.75)]
+    border_med = float(np.median(border_px)) if border_px.size else 255.0
+    center_med = float(np.median(center_px)) if center_px.size else 255.0
+    is_clean_full_scan = border_med > 220.0 and (center_med - border_med) < 15.0
 
     best_quad: np.ndarray | None = None
     best_area = 0.0
 
-    for mask in (edges, thresh):
-        contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-        contours = sorted(contours, key=cv2.contourArea, reverse=True)[:15]
-        for cnt in contours:
-            area = float(cv2.contourArea(cnt))
-            if area < img_area * 0.65 or area > img_area * 0.98:
-                continue
-            peri = cv2.arcLength(cnt, True)
-            approx = cv2.approxPolyDP(cnt, 0.02 * peri, True)
-            if len(approx) == 4 and cv2.isContourConvex(approx):
-                _, _, bw, bh = cv2.boundingRect(approx)
-                if bw < w * 0.75 or bh < h * 0.75:
+    if not is_clean_full_scan:
+        blurred = cv2.GaussianBlur(gray, (7, 7), 0)
+        _, otsu = cv2.threshold(blurred, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+        thr_val = min(230, max(120, int(border_med + max(0.0, center_med - border_med) * 0.35)))
+        _, bright = cv2.threshold(blurred, thr_val, 255, cv2.THRESH_BINARY)
+        edges = cv2.Canny(blurred, 40, 140)
+        edges = cv2.dilate(edges, np.ones((5, 5), np.uint8), iterations=1)
+        close_kernel = np.ones((15, 15), np.uint8)
+
+        candidate_masks = (
+            cv2.morphologyEx(bright, cv2.MORPH_CLOSE, close_kernel),
+            cv2.morphologyEx(otsu, cv2.MORPH_CLOSE, close_kernel),
+            edges,
+        )
+        for mask in candidate_masks:
+            contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            contours = sorted(contours, key=cv2.contourArea, reverse=True)[:10]
+            for cnt in contours:
+                area = float(cv2.contourArea(cnt))
+                if area < img_area * 0.35 or area > img_area * 0.98:
                     continue
-                # Check aspect ratio is close to A4 (1.41)
-                aspect = bw / bh
-                if 1.2 < aspect < 1.6:
-                    if area > best_area:
-                        best_area = area
-                        best_quad = _order_square_points(approx)
-                break
+                peri = cv2.arcLength(cnt, True)
+                for eps in (0.02, 0.03, 0.04):
+                    approx = cv2.approxPolyDP(cnt, eps * peri, True)
+                    if len(approx) == 4 and cv2.isContourConvex(approx):
+                        quad = _order_square_points(approx)
+                        tw = float(np.linalg.norm(quad[1] - quad[0]))
+                        bw_q = float(np.linalg.norm(quad[2] - quad[3]))
+                        lh = float(np.linalg.norm(quad[3] - quad[0]))
+                        rh = float(np.linalg.norm(quad[2] - quad[1]))
+                        avg_w = (tw + bw_q) * 0.5
+                        avg_h = (lh + rh) * 0.5
+                        # Orientation-independent A4 aspect check (~1.414)
+                        ratio = max(avg_w, avg_h) / max(1.0, min(avg_w, avg_h))
+                        if 1.15 <= ratio <= 1.75 and area > best_area:
+                            best_area = area
+                            best_quad = quad
+                        break
 
     if best_quad is not None:
         top_w = float(np.linalg.norm(best_quad[1] - best_quad[0]))
@@ -524,7 +554,7 @@ def warp_document_fallback(image_bgr: np.ndarray) -> np.ndarray:
         warped = cv2.warpPerspective(image_bgr, matrix, (dst_w, dst_h))
         return warped
 
-    # No clean 4-corner contour found: gentle contrast enhancement on original photo
+    # No clean 4-corner paper contour found: gentle contrast enhancement on original photo
     lab = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2LAB)
     l_chan, a_chan, b_chan = cv2.split(lab)
     clahe = cv2.createCLAHE(clipLimit=1.5, tileGridSize=(8, 8))
@@ -1276,12 +1306,15 @@ def crop_header_variant_box(warped_bgr: np.ndarray) -> bytes | None:
     return buf.tobytes() if ok else None
 
 
-def crop_external_header_variant(image_bgr: np.ndarray) -> bytes | None:
-    """Lock 2: tight top header strip crop for external/BMB Variant field OCR."""
+def crop_external_header_variant(
+    image_bgr: np.ndarray, *, top_ratio: float = 0.18
+) -> bytes | None:
+    """Lock 2: top header strip crop for external/BMB Variant & Name OCR."""
     if image_bgr is None or image_bgr.size == 0:
         return None
     h, w = image_bgr.shape[:2]
-    y2 = max(1, int(h * 0.18))
+    ratio = max(0.05, min(1.0, float(top_ratio)))
+    y2 = max(1, int(h * ratio))
     crop = image_bgr[0:y2, 0:w]
     if crop.size == 0:
         return None
@@ -1301,10 +1334,10 @@ def crop_external_bmb_regions(
 ) -> dict[str, bytes]:
     """Split an external BMB/abiturient sheet into 3 focused high-res regions (4 crops):
 
-    1. ``"header"``    — top 0%..22% (Student Name + Variant)
-    2. ``"mcq_left"``  — middle 20%..62%, left half 0%..54% (closed MCQ bubbles)
-    3. ``"mcq_right"`` — middle 20%..62%, right half 46%..100% (closed MCQ bubbles)
-    4. ``"open"``      — bottom 55%..95% (open-ended 36a–45b handwritten math answers)
+    1. ``"header"``    — top 0%..36% (Student Name + Variant across all BMB layouts)
+    2. ``"mcq_left"``  — middle 14%..66%, left half 0%..54% (closed MCQ bubbles)
+    3. ``"mcq_right"`` — middle 14%..66%, right half 46%..100% (closed MCQ bubbles)
+    4. ``"open"``      — lower 38%..97% (open-ended 36a–45b handwritten math answers)
     """
     if image_bgr is None or image_bgr.size == 0:
         return {}
@@ -1328,17 +1361,17 @@ def crop_external_bmb_regions(
         return buf.tobytes() if ok else b""
 
     specs = {
-        "header": image_bgr[0 : max(1, int(h * 0.22)), 0:w],
+        "header": image_bgr[0 : max(1, int(h * 0.36)), 0:w],
         "mcq_left": image_bgr[
-            int(h * 0.20) : max(int(h * 0.20) + 1, int(h * 0.62)),
+            int(h * 0.14) : max(int(h * 0.14) + 1, int(h * 0.66)),
             0 : max(1, int(w * 0.54)),
         ],
         "mcq_right": image_bgr[
-            int(h * 0.20) : max(int(h * 0.20) + 1, int(h * 0.62)),
+            int(h * 0.14) : max(int(h * 0.14) + 1, int(h * 0.66)),
             int(w * 0.46) : w,
         ],
         "open": image_bgr[
-            int(h * 0.55) : max(int(h * 0.55) + 1, int(h * 0.95)),
+            int(h * 0.38) : max(int(h * 0.38) + 1, int(h * 0.97)),
             0:w,
         ],
     }

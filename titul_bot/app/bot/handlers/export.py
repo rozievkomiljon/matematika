@@ -26,8 +26,10 @@ from app.bot.states import ExportResults
 from app.db.session import async_session_factory
 from app.db.repository import (
     compute_student_progress_deltas,
+    create_teacher,
     get_exam,
     get_submissions_by_exam,
+    get_teacher,
 )
 from app.services.cleanup_service import safe_remove_file
 from app.services.export_service import (
@@ -44,15 +46,34 @@ def _safe_export_name(title: str, fallback: str = "exam") -> str:
     return cleaned or fallback
 
 
+async def _ensure_actor_teacher_id(callback: CallbackQuery) -> int | None:
+    user = getattr(callback, "from_user", None)
+    if user is None:
+        return None
+    async with async_session_factory() as session:
+        teacher = await get_teacher(session, telegram_id=int(user.id))
+        if teacher is None:
+            teacher = await create_teacher(
+                session,
+                telegram_id=int(user.id),
+                full_name=getattr(user, "full_name", "") or "",
+            )
+            await session.commit()
+        return int(teacher.id)
+
+
 @router.callback_query(F.data.startswith("dashboard:results:"))
 async def cb_exam_results(callback: CallbackQuery, state: FSMContext) -> None:
     exam_id = int(callback.data.split(":")[2])
+    teacher_id = await _ensure_actor_teacher_id(callback)
     await state.set_state(ExportResults.choosing_exam)
     await state.update_data(export_exam_id=exam_id)
 
     async with async_session_factory() as session:
-        exam = await get_exam(session, exam_id=exam_id)
-        submissions = await get_submissions_by_exam(session, exam_id=exam_id)
+        exam = await get_exam(session, exam_id=exam_id, teacher_id=teacher_id)
+        submissions = (
+            await get_submissions_by_exam(session, exam_id=exam_id) if exam else []
+        )
 
     if not exam:
         await callback.answer("❌ Imtihon topilmadi.")
@@ -98,11 +119,16 @@ async def cb_exam_results(callback: CallbackQuery, state: FSMContext) -> None:
 @router.callback_query(F.data.startswith("export:xlsx:"))
 async def cb_export_xlsx(callback: CallbackQuery) -> None:
     exam_id = int(callback.data.split(":")[2])
+    teacher_id = await _ensure_actor_teacher_id(callback)
     async with async_session_factory() as session:
-        exam = await get_exam(session, exam_id=exam_id)
-        submissions = await get_submissions_by_exam(session, exam_id=exam_id)
-        progress_deltas = await compute_student_progress_deltas(
-            session, exam_id=exam_id
+        exam = await get_exam(session, exam_id=exam_id, teacher_id=teacher_id)
+        submissions = (
+            await get_submissions_by_exam(session, exam_id=exam_id) if exam else []
+        )
+        progress_deltas = (
+            await compute_student_progress_deltas(session, exam_id=exam_id)
+            if exam
+            else {}
         )
 
     if not exam:
@@ -135,10 +161,13 @@ async def cb_export_xlsx(callback: CallbackQuery) -> None:
 @router.callback_query(F.data.startswith("export:zip:"))
 async def cb_export_zip(callback: CallbackQuery, bot: Any = None) -> None:
     exam_id = int(callback.data.split(":")[2])
+    teacher_id = await _ensure_actor_teacher_id(callback)
     bot = bot or getattr(callback, "bot", None)
     async with async_session_factory() as session:
-        exam = await get_exam(session, exam_id=exam_id)
-        submissions = await get_submissions_by_exam(session, exam_id=exam_id)
+        exam = await get_exam(session, exam_id=exam_id, teacher_id=teacher_id)
+        submissions = (
+            await get_submissions_by_exam(session, exam_id=exam_id) if exam else []
+        )
 
     if not exam:
         await callback.answer("❌ Imtihon topilmadi.")

@@ -129,11 +129,12 @@ async def create_group(
 
 
 async def get_group(
-    session: AsyncSession, *, group_id: int
+    session: AsyncSession, *, group_id: int, teacher_id: int | None = None
 ) -> StudentGroup | None:
-    result = await session.execute(
-        select(StudentGroup).where(StudentGroup.id == group_id)
-    )
+    stmt = select(StudentGroup).where(StudentGroup.id == group_id)
+    if teacher_id is not None:
+        stmt = stmt.where(StudentGroup.teacher_id == teacher_id)
+    result = await session.execute(stmt)
     return result.scalar_one_or_none()
 
 
@@ -161,12 +162,13 @@ async def update_group_classification(
     session: AsyncSession,
     *,
     group_id: int,
+    teacher_id: int | None = None,
     category: str | None = None,
     schedule_note: str | None = None,
     clear_schedule: bool = False,
 ) -> StudentGroup | None:
     """Update a group's ``category`` and/or optional ``schedule_note``."""
-    group = await get_group(session, group_id=group_id)
+    group = await get_group(session, group_id=group_id, teacher_id=teacher_id)
     if group is None:
         return None
     if category is not None:
@@ -181,10 +183,14 @@ async def update_group_classification(
 
 
 async def rename_group(
-    session: AsyncSession, *, group_id: int, new_name: str
+    session: AsyncSession,
+    *,
+    group_id: int,
+    new_name: str,
+    teacher_id: int | None = None,
 ) -> StudentGroup | None:
     """Rename a group and sync ``Exam.group_name`` on all linked exams."""
-    group = await get_group(session, group_id=group_id)
+    group = await get_group(session, group_id=group_id, teacher_id=teacher_id)
     if group is None:
         return None
     cleaned = new_name.strip()
@@ -198,10 +204,14 @@ async def rename_group(
 
 
 async def update_group_roster(
-    session: AsyncSession, *, group_id: int, roster: list[str]
+    session: AsyncSession,
+    *,
+    group_id: int,
+    roster: list[str],
+    teacher_id: int | None = None,
 ) -> StudentGroup | None:
     """Update ``StudentGroup.roster_json`` and sync linked exams' ``roster_json``."""
-    group = await get_group(session, group_id=group_id)
+    group = await get_group(session, group_id=group_id, teacher_id=teacher_id)
     if group is None:
         return None
     cleaned = [item.strip() for item in roster if item and item.strip()]
@@ -214,9 +224,11 @@ async def update_group_roster(
     return group
 
 
-async def delete_group(session: AsyncSession, *, group_id: int) -> bool:
+async def delete_group(
+    session: AsyncSession, *, group_id: int, teacher_id: int | None = None
+) -> bool:
     """Delete a group and unlink any associated exams (preserving exams/submissions)."""
-    group = await get_group(session, group_id=group_id)
+    group = await get_group(session, group_id=group_id, teacher_id=teacher_id)
     if group is None:
         return False
     await session.execute(
@@ -228,10 +240,14 @@ async def delete_group(session: AsyncSession, *, group_id: int) -> bool:
 
 
 async def link_group_chat(
-    session: AsyncSession, *, group_id: int, telegram_chat_id: int
+    session: AsyncSession,
+    *,
+    group_id: int,
+    telegram_chat_id: int,
+    teacher_id: int | None = None,
 ) -> StudentGroup | None:
     """Link a Telegram group/channel chat ID to a ``StudentGroup`` and its linked exams."""
-    group = await get_group(session, group_id=group_id)
+    group = await get_group(session, group_id=group_id, teacher_id=teacher_id)
     if group is None:
         return None
     chat_id = int(telegram_chat_id)
@@ -247,10 +263,14 @@ async def link_group_chat(
 
 
 async def link_exam_chat(
-    session: AsyncSession, *, exam_id: int, telegram_chat_id: int
+    session: AsyncSession,
+    *,
+    exam_id: int,
+    telegram_chat_id: int,
+    teacher_id: int | None = None,
 ) -> Exam | None:
     """Link a Telegram group/channel chat ID to an ``Exam`` (and its group if unlinked)."""
-    exam = await get_exam(session, exam_id=exam_id)
+    exam = await get_exam(session, exam_id=exam_id, teacher_id=teacher_id)
     if exam is None:
         return None
     chat_id = int(telegram_chat_id)
@@ -460,13 +480,14 @@ async def set_exam_variant_key(
     exam_id: int,
     variant: Any,
     answer_key: dict,
+    teacher_id: int | None = None,
 ) -> Exam | None:
     """Set or update the answer key for one variant (``"1"``..``"4"``).
 
     Updating Variant ``"1"`` also synchronizes ``Exam.answer_key_json`` for
     100% backward compatibility with legacy single-key callers.
     """
-    exam = await get_exam(session, exam_id=exam_id)
+    exam = await get_exam(session, exam_id=exam_id, teacher_id=teacher_id)
     if exam is None:
         return None
     norm_v = normalize_variant(variant)
@@ -481,10 +502,14 @@ async def set_exam_variant_key(
 
 
 async def rename_exam(
-    session: AsyncSession, *, exam_id: int, new_title: str
+    session: AsyncSession,
+    *,
+    exam_id: int,
+    new_title: str,
+    teacher_id: int | None = None,
 ) -> Exam | None:
     """Rename an exam's title."""
-    exam = await get_exam(session, exam_id=exam_id)
+    exam = await get_exam(session, exam_id=exam_id, teacher_id=teacher_id)
     if exam is None:
         return None
     exam.title = new_title.strip()
@@ -504,8 +529,13 @@ async def get_exams_by_group(
     return list(result.scalars().all())
 
 
-async def get_exam(session: AsyncSession, *, exam_id: int) -> Exam | None:
-    result = await session.execute(select(Exam).where(Exam.id == exam_id))
+async def get_exam(
+    session: AsyncSession, *, exam_id: int, teacher_id: int | None = None
+) -> Exam | None:
+    stmt = select(Exam).where(Exam.id == exam_id)
+    if teacher_id is not None:
+        stmt = stmt.where(Exam.teacher_id == teacher_id)
+    result = await session.execute(stmt)
     return result.scalar_one_or_none()
 
 
@@ -586,6 +616,18 @@ async def set_submission_telegram_file_id(
 async def get_submission(session: AsyncSession, *, submission_id: int) -> Submission | None:
     result = await session.execute(
         select(Submission).where(Submission.id == submission_id)
+    )
+    return result.scalar_one_or_none()
+
+
+async def get_submission_for_teacher(
+    session: AsyncSession, *, submission_id: int, teacher_id: int
+) -> Submission | None:
+    """Return a submission only if its parent exam belongs to ``teacher_id``."""
+    result = await session.execute(
+        select(Submission)
+        .join(Exam, Submission.exam_id == Exam.id)
+        .where(Submission.id == submission_id, Exam.teacher_id == teacher_id)
     )
     return result.scalar_one_or_none()
 
@@ -1038,6 +1080,7 @@ async def regrade_exam_submissions(
     session: AsyncSession,
     *,
     exam_id: int,
+    teacher_id: int | None = None,
     new_answer_key: dict | None = None,
     variant: str | None = None,
     output_dir: str = "uploads/annotated",
@@ -1048,7 +1091,7 @@ async def regrade_exam_submissions(
     and re-renders annotated JPGs for every submission belonging to ``exam_id``
     using each submission's matched ``variant`` answer key.
     """
-    exam = await get_exam(session, exam_id=exam_id)
+    exam = await get_exam(session, exam_id=exam_id, teacher_id=teacher_id)
     if exam is None:
         return []
 
@@ -1265,6 +1308,7 @@ async def clone_exam(
     session: AsyncSession,
     *,
     source_exam_id: int,
+    teacher_id: int | None = None,
     new_title: str | None = None,
 ) -> Exam | None:
     """Clone an exam's layout, grading structure, and linked group into a fresh exam.
@@ -1272,7 +1316,7 @@ async def clone_exam(
     The cloned exam starts with an empty answer key so the teacher can enter
     the new exam's answer key immediately.
     """
-    source = await get_exam(session, exam_id=source_exam_id)
+    source = await get_exam(session, exam_id=source_exam_id, teacher_id=teacher_id)
     if source is None:
         return None
 

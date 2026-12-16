@@ -32,6 +32,7 @@ from aiogram.types import (
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     Message,
+    WebAppInfo,
 )
 
 from app.bot.keyboards import (
@@ -234,6 +235,38 @@ async def cmd_health(message: Message) -> None:
     await message.answer(report)
 
 
+@router.message(Command("app"))
+async def cmd_mini_app(message: Message) -> None:
+    """Send a Telegram Mini App launcher button (Scanner + Full Results)."""
+    clean_url = (settings.WEBAPP_URL or "").strip().rstrip("/")
+    if not clean_url:
+        await message.answer(
+            "📱 Mini App hozircha sozlanmagan (<code>WEBAPP_URL</code> bo'sh)."
+        )
+        return
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="📷 Skaner (Mini App)",
+                    web_app=WebAppInfo(url=f"{clean_url}/scanner"),
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="📊 Natijalar & Guruhlar",
+                    web_app=WebAppInfo(url=f"{clean_url}/scanner?tab=results"),
+                )
+            ],
+        ]
+    )
+    await message.answer(
+        "📱 <b>Titul Varaq Mini App</b>\n"
+        "Kamera skaneri, guruhlar, Rasch/100% natijalar, tahrirlash va Excel eksport:",
+        reply_markup=kb,
+    )
+
+
 @router.message(Command("help"))
 @router.message(F.text == "❓ Yordam")
 async def cmd_help(message: Message, state: FSMContext) -> None:
@@ -288,6 +321,15 @@ async def _ensure_teacher(telegram_id: int, full_name: str) -> Any:
             )
             await session.commit()
         return teacher
+
+
+async def _actor_teacher_id(target: Message | CallbackQuery) -> int | None:
+    """Return the ``Teacher.id`` for the Telegram user initiating ``target``."""
+    user = getattr(target, "from_user", None)
+    if user is None:
+        return None
+    teacher = await _ensure_teacher(int(user.id), getattr(user, "full_name", "") or "")
+    return int(teacher.id)
 
 
 def _preset_sections(preset: str) -> list[dict[str, Any]]:
@@ -361,9 +403,14 @@ async def cmd_start(
         return
 
     await _ensure_teacher(message.from_user.id, message.from_user.full_name or "")
+    admin_hint = (
+        "\n\n🛡 Admin panel (o'qituvchilarni qo'shish/boshqarish): /admin"
+        if _is_owner_admin(getattr(message.from_user, "id", None))
+        else ""
+    )
     await message.answer(
         "Assalomu alaykum! Titul Varaq skaner botiga xush kelibsiz.\n"
-        "Quyidagilardan birini tanlang:",
+        f"Quyidagilardan birini tanlang:{admin_hint}",
         reply_markup=MAIN_MENU_KEYBOARD,
     )
 
@@ -617,9 +664,17 @@ async def _show_groups_list(
         await target.answer(text, reply_markup=kb)
 
 
-async def _show_group_detail(target: Message | CallbackQuery, group_id: int, *, edit: bool = False) -> None:
+async def _show_group_detail(
+    target: Message | CallbackQuery,
+    group_id: int,
+    *,
+    edit: bool = False,
+    teacher_id: int | None = None,
+) -> None:
+    if teacher_id is None:
+        teacher_id = await _actor_teacher_id(target)
     async with async_session_factory() as session:
-        group = await get_group(session, group_id=group_id)
+        group = await get_group(session, group_id=group_id, teacher_id=teacher_id)
         if not group:
             msg = "❌ Guruh topilmadi."
             if isinstance(target, CallbackQuery):
@@ -729,9 +784,10 @@ async def process_new_group_name(message: Message, state: FSMContext) -> None:
 @router.callback_query(F.data.startswith("group:classify:"))
 async def cb_group_classify(callback: CallbackQuery, state: FSMContext) -> None:
     group_id = int(callback.data.split(":")[2])
+    teacher_id = await _actor_teacher_id(callback)
     await state.clear()
     async with async_session_factory() as session:
-        group = await get_group(session, group_id=group_id)
+        group = await get_group(session, group_id=group_id, teacher_id=teacher_id)
     if not group:
         await callback.answer("❌ Guruh topilmadi.")
         return
@@ -748,9 +804,10 @@ async def cb_group_set_category(callback: CallbackQuery, state: FSMContext) -> N
     parts = callback.data.split(":", 3)
     group_id = int(parts[2])
     category = parts[3] if len(parts) > 3 else "Boshqa"
+    teacher_id = await _actor_teacher_id(callback)
     async with async_session_factory() as session:
         group = await update_group_classification(
-            session, group_id=group_id, category=category
+            session, group_id=group_id, teacher_id=teacher_id, category=category
         )
         await session.commit()
     if not group:
@@ -792,9 +849,10 @@ async def process_group_schedule(message: Message, state: FSMContext) -> None:
         await message.answer("❌ Guruh topilmadi.", reply_markup=MAIN_MENU_KEYBOARD)
         return
 
+    teacher_id = await _actor_teacher_id(message)
     async with async_session_factory() as session:
         group = await update_group_classification(
-            session, group_id=group_id, schedule_note=note
+            session, group_id=group_id, teacher_id=teacher_id, schedule_note=note
         )
         await session.commit()
 
@@ -820,6 +878,12 @@ async def cb_group_open(callback: CallbackQuery, state: FSMContext) -> None:
 @router.callback_query(F.data.startswith("group:rename:"))
 async def cb_group_rename(callback: CallbackQuery, state: FSMContext) -> None:
     group_id = int(callback.data.split(":")[2])
+    teacher_id = await _actor_teacher_id(callback)
+    async with async_session_factory() as session:
+        group = await get_group(session, group_id=group_id, teacher_id=teacher_id)
+    if not group:
+        await callback.answer("❌ Guruh topilmadi.")
+        return
     await state.set_state(GroupManagement.waiting_for_new_group_name)
     await state.update_data(manage_group_id=group_id)
     await callback.message.answer(
@@ -841,8 +905,11 @@ async def process_rename_group(message: Message, state: FSMContext) -> None:
 
     data = await state.get_data()
     group_id = int(data["manage_group_id"])
+    teacher_id = await _actor_teacher_id(message)
     async with async_session_factory() as session:
-        group = await rename_group(session, group_id=group_id, new_name=new_name)
+        group = await rename_group(
+            session, group_id=group_id, new_name=new_name, teacher_id=teacher_id
+        )
         await session.commit()
 
     await state.clear()
@@ -860,8 +927,9 @@ async def process_rename_group(message: Message, state: FSMContext) -> None:
 @router.callback_query(F.data.startswith("group:roster:"))
 async def cb_group_roster(callback: CallbackQuery, state: FSMContext) -> None:
     group_id = int(callback.data.split(":")[2])
+    teacher_id = await _actor_teacher_id(callback)
     async with async_session_factory() as session:
-        group = await get_group(session, group_id=group_id)
+        group = await get_group(session, group_id=group_id, teacher_id=teacher_id)
     if not group:
         await callback.answer("❌ Guruh topilmadi.")
         return
@@ -912,8 +980,11 @@ async def process_group_roster(
         await message.answer("Ro'yxat bo'sh. Kamida bitta ism-familiya kiriting:")
         return
 
+    teacher_id = await _actor_teacher_id(message)
     async with async_session_factory() as session:
-        group = await update_group_roster(session, group_id=group_id, roster=roster)
+        group = await update_group_roster(
+            session, group_id=group_id, roster=roster, teacher_id=teacher_id
+        )
         await session.commit()
 
     await state.clear()
@@ -931,8 +1002,9 @@ async def process_group_roster(
 @router.callback_query(F.data.startswith("group:stats:"))
 async def cb_group_stats(callback: CallbackQuery) -> None:
     group_id = int(callback.data.split(":")[2])
+    teacher_id = await _actor_teacher_id(callback)
     async with async_session_factory() as session:
-        group = await get_group(session, group_id=group_id)
+        group = await get_group(session, group_id=group_id, teacher_id=teacher_id)
         if not group:
             await callback.answer("❌ Guruh topilmadi.")
             return
@@ -956,8 +1028,9 @@ async def cb_group_stats(callback: CallbackQuery) -> None:
 @router.callback_query(F.data.startswith("group:delete:"))
 async def cb_group_delete(callback: CallbackQuery) -> None:
     group_id = int(callback.data.split(":")[2])
+    teacher_id = await _actor_teacher_id(callback)
     async with async_session_factory() as session:
-        deleted = await delete_group(session, group_id=group_id)
+        deleted = await delete_group(session, group_id=group_id, teacher_id=teacher_id)
         await session.commit()
     if not deleted:
         await callback.answer("❌ Guruh topilmadi.")
@@ -1028,8 +1101,9 @@ async def cb_exam_group_pick(callback: CallbackQuery, state: FSMContext) -> None
         return
 
     group_id = int(choice)
+    teacher_id = await _actor_teacher_id(callback)
     async with async_session_factory() as session:
-        group = await get_group(session, group_id=group_id)
+        group = await get_group(session, group_id=group_id, teacher_id=teacher_id)
     if not group:
         await callback.answer("❌ Guruh topilmadi.")
         return
@@ -1348,7 +1422,9 @@ async def _finalize_exam(
     async with async_session_factory() as session:
         linked_chat = None
         if data.get("group_id"):
-            grp = await get_group(session, group_id=int(data["group_id"]))
+            grp = await get_group(
+                session, group_id=int(data["group_id"]), teacher_id=teacher.id
+            )
             if grp and grp.telegram_chat_id is not None:
                 linked_chat = grp.telegram_chat_id
         exam = await create_exam(
@@ -1412,10 +1488,9 @@ async def _finalize_exam(
 @router.callback_query(F.data.startswith("dashboard:open:"))
 async def cb_dashboard_open(callback: CallbackQuery, state: FSMContext) -> None:
     exam_id = int(callback.data.split(":")[2])
-    await state.set_state(None)
-    await state.update_data(active_exam_id=exam_id, scan_exam_id=exam_id)
+    teacher_id = await _actor_teacher_id(callback)
     async with async_session_factory() as session:
-        exam = await get_exam(session, exam_id=exam_id)
+        exam = await get_exam(session, exam_id=exam_id, teacher_id=teacher_id)
         review_count = (
             len(await get_review_queue(session, exam_id=exam_id)) if exam else 0
         )
@@ -1425,6 +1500,8 @@ async def cb_dashboard_open(callback: CallbackQuery, state: FSMContext) -> None:
     if not exam:
         await callback.answer("Imtihon topilmadi.")
         return
+    await state.set_state(None)
+    await state.update_data(active_exam_id=exam_id, scan_exam_id=exam_id)
     tg_status = "✅ Ulangan" if linked_chat is not None else "➖ Ulanmagan"
     await _safe_edit_or_send(
         callback,
@@ -1506,8 +1583,9 @@ async def _send_exam_pdf(
 @router.callback_query(F.data.startswith("dashboard:pdf:"))
 async def cb_dashboard_pdf(callback: CallbackQuery) -> None:
     exam_id = int(callback.data.split(":")[2])
+    teacher_id = await _actor_teacher_id(callback)
     async with async_session_factory() as session:
-        exam = await get_exam(session, exam_id=exam_id)
+        exam = await get_exam(session, exam_id=exam_id, teacher_id=teacher_id)
     if not exam:
         await callback.answer("Imtihon topilmadi.")
         return
@@ -1536,8 +1614,9 @@ async def cb_dashboard_pdf(callback: CallbackQuery) -> None:
 @router.callback_query(F.data.startswith("pdf:menu:"))
 async def cb_pdf_menu(callback: CallbackQuery) -> None:
     exam_id = int(callback.data.split(":")[2])
+    teacher_id = await _actor_teacher_id(callback)
     async with async_session_factory() as session:
-        exam = await get_exam(session, exam_id=exam_id)
+        exam = await get_exam(session, exam_id=exam_id, teacher_id=teacher_id)
     if not exam:
         await callback.answer("Imtihon topilmadi.")
         return
@@ -1556,8 +1635,9 @@ async def cb_dashboard_pdf_variant(callback: CallbackQuery) -> None:
     parts = callback.data.split(":")
     exam_id = int(parts[2])
     target = parts[3] if len(parts) > 3 else "1"
+    teacher_id = await _actor_teacher_id(callback)
     async with async_session_factory() as session:
-        exam = await get_exam(session, exam_id=exam_id)
+        exam = await get_exam(session, exam_id=exam_id, teacher_id=teacher_id)
     if not exam:
         await callback.answer("Imtihon topilmadi.")
         return
@@ -1574,13 +1654,14 @@ async def cb_dashboard_pdf_variant(callback: CallbackQuery) -> None:
 @router.callback_query(F.data.startswith("dashboard:variants:"))
 async def cb_dashboard_variants(callback: CallbackQuery, state: FSMContext) -> None:
     exam_id = int(callback.data.split(":")[2])
-    await state.set_state(None)
-    await state.update_data(active_exam_id=exam_id, scan_exam_id=exam_id)
+    teacher_id = await _actor_teacher_id(callback)
     async with async_session_factory() as session:
-        exam = await get_exam(session, exam_id=exam_id)
+        exam = await get_exam(session, exam_id=exam_id, teacher_id=teacher_id)
     if not exam:
         await callback.answer("Imtihon topilmadi.")
         return
+    await state.set_state(None)
+    await state.update_data(active_exam_id=exam_id, scan_exam_id=exam_id)
     vmap = exam.get_variants_map()
     await _safe_edit_or_send(
         callback,
@@ -1622,8 +1703,9 @@ async def cb_variant_edit(callback: CallbackQuery, state: FSMContext) -> None:
     parts = callback.data.split(":")
     exam_id = int(parts[2])
     variant = normalize_variant(parts[3] if len(parts) > 3 else "1")
+    teacher_id = await _actor_teacher_id(callback)
     async with async_session_factory() as session:
-        exam = await get_exam(session, exam_id=exam_id)
+        exam = await get_exam(session, exam_id=exam_id, teacher_id=teacher_id)
     if not exam:
         await callback.answer("Imtihon topilmadi.")
         return
@@ -1638,13 +1720,27 @@ async def cb_variant_text(callback: CallbackQuery, state: FSMContext) -> None:
     parts = callback.data.split(":")
     exam_id = int(parts[2])
     variant = normalize_variant(parts[3] if len(parts) > 3 else "1")
-    await _prompt_variant_text_input(callback, state, exam_id, variant)
+    teacher_id = await _actor_teacher_id(callback)
+    async with async_session_factory() as session:
+        exam = await get_exam(session, exam_id=exam_id, teacher_id=teacher_id)
+    if not exam:
+        await callback.answer("Imtihon topilmadi.")
+        return
+    await _prompt_variant_text_input(
+        callback, state, exam_id, variant, exam_title=exam.title
+    )
     await callback.answer()
 
 
 @router.callback_query(F.data.startswith("dashboard:scan:"))
 async def cb_dashboard_scan(callback: CallbackQuery, state: FSMContext) -> None:
     exam_id = int(callback.data.split(":")[2])
+    teacher_id = await _actor_teacher_id(callback)
+    async with async_session_factory() as session:
+        exam = await get_exam(session, exam_id=exam_id, teacher_id=teacher_id)
+    if not exam:
+        await callback.answer("Imtihon topilmadi.")
+        return
     await state.set_state(None)
     await state.update_data(active_exam_id=exam_id, scan_exam_id=exam_id)
     await _safe_edit_or_send(
@@ -1751,8 +1847,9 @@ def _extract_roster_text(filename: str | None, raw: bytes) -> str:
 @router.callback_query(F.data.startswith("dashboard:roster:"))
 async def cb_dashboard_roster(callback: CallbackQuery, state: FSMContext) -> None:
     exam_id = int(callback.data.split(":")[2])
+    teacher_id = await _actor_teacher_id(callback)
     async with async_session_factory() as session:
-        exam = await get_exam(session, exam_id=exam_id)
+        exam = await get_exam(session, exam_id=exam_id, teacher_id=teacher_id)
     if not exam:
         await callback.answer("Imtihon topilmadi.")
         return
@@ -1806,8 +1903,9 @@ async def process_roster_input(message: Message, state: FSMContext, bot: Any = N
         )
         return
 
+    teacher_id = await _actor_teacher_id(message)
     async with async_session_factory() as session:
-        exam = await get_exam(session, exam_id=int(exam_id))
+        exam = await get_exam(session, exam_id=int(exam_id), teacher_id=teacher_id)
         if not exam:
             await state.clear()
             await message.answer("❌ Imtihon topilmadi.", reply_markup=MAIN_MENU_KEYBOARD)
@@ -1816,7 +1914,7 @@ async def process_roster_input(message: Message, state: FSMContext, bot: Any = N
         group_synced = False
         if exam.group_id:
             group = await update_group_roster(
-                session, group_id=exam.group_id, roster=roster
+                session, group_id=exam.group_id, roster=roster, teacher_id=teacher_id
             )
             group_synced = group is not None
         await session.commit()
@@ -1846,6 +1944,12 @@ async def process_roster_input(message: Message, state: FSMContext, bot: Any = N
 @router.callback_query(F.data.startswith("dashboard:rename:"))
 async def cb_dashboard_rename(callback: CallbackQuery, state: FSMContext) -> None:
     exam_id = int(callback.data.split(":")[2])
+    teacher_id = await _actor_teacher_id(callback)
+    async with async_session_factory() as session:
+        exam = await get_exam(session, exam_id=exam_id, teacher_id=teacher_id)
+    if not exam:
+        await callback.answer("Imtihon topilmadi.")
+        return
     await state.set_state(ExamCreation.waiting_for_new_exam_title)
     await state.update_data(edit_exam_id=exam_id)
     if callback.message is not None:
@@ -1868,8 +1972,11 @@ async def process_new_exam_title(message: Message, state: FSMContext) -> None:
 
     data = await state.get_data()
     exam_id = int(data["edit_exam_id"])
+    teacher_id = await _actor_teacher_id(message)
     async with async_session_factory() as session:
-        exam = await rename_exam(session, exam_id=exam_id, new_title=new_title)
+        exam = await rename_exam(
+            session, exam_id=exam_id, new_title=new_title, teacher_id=teacher_id
+        )
         await session.commit()
 
     await state.clear()
@@ -1892,6 +1999,12 @@ async def process_new_exam_title(message: Message, state: FSMContext) -> None:
 @router.callback_query(F.data.startswith("dashboard:editkey:"))
 async def cb_dashboard_editkey(callback: CallbackQuery, state: FSMContext) -> None:
     exam_id = int(callback.data.split(":")[2])
+    teacher_id = await _actor_teacher_id(callback)
+    async with async_session_factory() as session:
+        exam = await get_exam(session, exam_id=exam_id, teacher_id=teacher_id)
+    if not exam:
+        await callback.answer("Imtihon topilmadi.")
+        return
     await state.set_state(ExamCreation.waiting_for_new_answer_key)
     await state.update_data(edit_exam_id=exam_id, edit_variant="1")
     if callback.message is not None:
@@ -1915,18 +2028,23 @@ async def process_new_answer_key(message: Message, state: FSMContext) -> None:
     data = await state.get_data()
     exam_id = int(data["edit_exam_id"])
     edit_variant = normalize_variant(data.get("edit_variant", "1"))
+    teacher_id = await _actor_teacher_id(message)
     multi = _parse_multi_variant_key_text(raw)
 
     if multi:
         async with async_session_factory() as session:
-            exam = await get_exam(session, exam_id=exam_id)
+            exam = await get_exam(session, exam_id=exam_id, teacher_id=teacher_id)
             if not exam:
                 await state.clear()
                 await message.answer("❌ Imtihon topilmadi.", reply_markup=MAIN_MENU_KEYBOARD)
                 return
             for v_key, v_answers in multi.items():
                 exam = await set_exam_variant_key(
-                    session, exam_id=exam_id, variant=v_key, answer_key=v_answers
+                    session,
+                    exam_id=exam_id,
+                    variant=v_key,
+                    answer_key=v_answers,
+                    teacher_id=teacher_id,
                 )
             submissions = await get_submissions_by_exam(session, exam_id=exam_id)
             await session.commit()
@@ -1945,7 +2063,11 @@ async def process_new_answer_key(message: Message, state: FSMContext) -> None:
 
         async with async_session_factory() as session:
             exam = await set_exam_variant_key(
-                session, exam_id=exam_id, variant=edit_variant, answer_key=new_key
+                session,
+                exam_id=exam_id,
+                variant=edit_variant,
+                answer_key=new_key,
+                teacher_id=teacher_id,
             )
             if not exam:
                 await state.clear()
@@ -1979,22 +2101,25 @@ async def process_new_answer_key(message: Message, state: FSMContext) -> None:
 async def cb_regrade_run(callback: CallbackQuery, state: FSMContext) -> None:
     """Optional 1-tap bulk re-grade after the answer key changed."""
     exam_id = int(callback.data.split(":")[2])
-    await state.set_state(None)
-    await state.update_data(active_exam_id=exam_id, scan_exam_id=exam_id)
+    teacher_id = await _actor_teacher_id(callback)
 
     async with async_session_factory() as session:
-        exam = await get_exam(session, exam_id=exam_id)
+        exam = await get_exam(session, exam_id=exam_id, teacher_id=teacher_id)
         if not exam:
             await callback.answer("❌ Imtihon topilmadi.")
             return
         updated_subs = await regrade_exam_submissions(
             session,
             exam_id=exam_id,
+            teacher_id=teacher_id,
         )
         await session.commit()
         refreshed = await get_submissions_by_exam(session, exam_id=exam_id)
         title = exam.title
         available_variants = exam.available_variants
+
+    await state.set_state(None)
+    await state.update_data(active_exam_id=exam_id, scan_exam_id=exam_id)
 
     from app.services.export_service import format_regrade_summary
 
@@ -2015,16 +2140,20 @@ async def cb_regrade_run(callback: CallbackQuery, state: FSMContext) -> None:
 async def cb_dashboard_analytics(callback: CallbackQuery, state: FSMContext) -> None:
     """Show class statistics + question-level item analysis for one exam."""
     exam_id = int(callback.data.split(":")[2])
-    await state.set_state(None)
-    await state.update_data(active_exam_id=exam_id, scan_exam_id=exam_id)
+    teacher_id = await _actor_teacher_id(callback)
 
     async with async_session_factory() as session:
-        exam = await get_exam(session, exam_id=exam_id)
-        submissions = await get_submissions_by_exam(session, exam_id=exam_id)
+        exam = await get_exam(session, exam_id=exam_id, teacher_id=teacher_id)
+        submissions = (
+            await get_submissions_by_exam(session, exam_id=exam_id) if exam else []
+        )
 
     if not exam:
         await callback.answer("❌ Imtihon topilmadi.")
         return
+
+    await state.set_state(None)
+    await state.update_data(active_exam_id=exam_id, scan_exam_id=exam_id)
 
     from app.services.export_service import (
         format_exam_analytics,
@@ -2138,9 +2267,13 @@ async def cb_linkchat_group_pick(callback: CallbackQuery) -> None:
     parts = callback.data.split(":")
     group_id = int(parts[2])
     chat_id = int(parts[3])
+    teacher_id = await _actor_teacher_id(callback)
     async with async_session_factory() as session:
         grp = await link_group_chat(
-            session, group_id=group_id, telegram_chat_id=chat_id
+            session,
+            group_id=group_id,
+            telegram_chat_id=chat_id,
+            teacher_id=teacher_id,
         )
         await session.commit()
     if not grp:
@@ -2181,8 +2314,9 @@ async def _prompt_chat_link(
 @router.callback_query(F.data.startswith("group:linkchat:"))
 async def cb_group_linkchat(callback: CallbackQuery, state: FSMContext) -> None:
     group_id = int(callback.data.split(":")[2])
+    teacher_id = await _actor_teacher_id(callback)
     async with async_session_factory() as session:
-        group = await get_group(session, group_id=group_id)
+        group = await get_group(session, group_id=group_id, teacher_id=teacher_id)
     if not group:
         await callback.answer("❌ Guruh topilmadi.")
         return
@@ -2198,8 +2332,9 @@ async def cb_group_linkchat(callback: CallbackQuery, state: FSMContext) -> None:
 @router.callback_query(F.data.startswith("exam:linkchat:"))
 async def cb_exam_linkchat(callback: CallbackQuery, state: FSMContext) -> None:
     exam_id = int(callback.data.split(":")[2])
+    teacher_id = await _actor_teacher_id(callback)
     async with async_session_factory() as session:
-        exam = await get_exam(session, exam_id=exam_id)
+        exam = await get_exam(session, exam_id=exam_id, teacher_id=teacher_id)
     if not exam:
         await callback.answer("❌ Imtihon topilmadi.")
         return
@@ -2250,11 +2385,15 @@ async def process_chat_link_input(
     data = await state.get_data()
     target_type = data.get("link_target_type", "exam")
     target_id = int(data["link_target_id"])
+    teacher_id = await _actor_teacher_id(message)
 
     async with async_session_factory() as session:
         if target_type == "group":
             grp = await link_group_chat(
-                session, group_id=target_id, telegram_chat_id=resolved_chat_id
+                session,
+                group_id=target_id,
+                telegram_chat_id=resolved_chat_id,
+                teacher_id=teacher_id,
             )
             await session.commit()
             if not grp:
@@ -2266,11 +2405,14 @@ async def process_chat_link_input(
                 f"✅ Telegram guruh ulandi (ID: <code>{resolved_chat_id}</code>)!",
                 reply_markup=MAIN_MENU_KEYBOARD,
             )
-            await _show_group_detail(message, target_id)
+            await _show_group_detail(message, target_id, teacher_id=teacher_id)
             return
 
         exam = await link_exam_chat(
-            session, exam_id=target_id, telegram_chat_id=resolved_chat_id
+            session,
+            exam_id=target_id,
+            telegram_chat_id=resolved_chat_id,
+            teacher_id=teacher_id,
         )
         await session.commit()
         if not exam:
@@ -2302,8 +2444,9 @@ async def process_chat_link_input(
 async def cb_group_invite_link(callback: CallbackQuery, bot: Any = None) -> None:
     """Share deep link so students can link their Telegram accounts to this group."""
     group_id = int(callback.data.split(":")[2])
+    teacher_id = await _actor_teacher_id(callback)
     async with async_session_factory() as session:
-        group = await get_group(session, group_id=group_id)
+        group = await get_group(session, group_id=group_id, teacher_id=teacher_id)
         students = await list_students_by_group(session, group_id=group_id) if group else []
     if not group:
         await callback.answer("❌ Guruh topilmadi.")
@@ -2336,9 +2479,10 @@ async def cb_publish_to_group(callback: CallbackQuery, bot: Any = None) -> None:
     """1-tap publish visual PNG leaderboard + Uzbek caption to the linked group."""
     exam_id = int(callback.data.split(":")[2])
     bot = bot or getattr(callback, "bot", None)
+    teacher_id = await _actor_teacher_id(callback)
 
     async with async_session_factory() as session:
-        exam = await get_exam(session, exam_id=exam_id)
+        exam = await get_exam(session, exam_id=exam_id, teacher_id=teacher_id)
         if not exam:
             await callback.answer("❌ Imtihon topilmadi.")
             return
@@ -2407,8 +2551,9 @@ async def cb_publish_to_group(callback: CallbackQuery, bot: Any = None) -> None:
 async def cb_publish_copy_to_chat(callback: CallbackQuery) -> None:
     """Send the visual PNG leaderboard + caption directly to the teacher's private chat."""
     exam_id = int(callback.data.split(":")[2])
+    teacher_id = await _actor_teacher_id(callback)
     async with async_session_factory() as session:
-        exam = await get_exam(session, exam_id=exam_id)
+        exam = await get_exam(session, exam_id=exam_id, teacher_id=teacher_id)
         if not exam:
             await callback.answer("❌ Imtihon topilmadi.")
             return
@@ -2449,8 +2594,9 @@ async def cb_publish_copy_to_chat(callback: CallbackQuery) -> None:
 async def cb_publish_students_confirm(callback: CallbackQuery) -> None:
     """Show linked-student count confirmation before direct personal delivery."""
     exam_id = int(callback.data.split(":")[2])
+    teacher_id = await _actor_teacher_id(callback)
     async with async_session_factory() as session:
-        exam = await get_exam(session, exam_id=exam_id)
+        exam = await get_exam(session, exam_id=exam_id, teacher_id=teacher_id)
         if not exam:
             await callback.answer("❌ Imtihon topilmadi.")
             return
@@ -2488,9 +2634,10 @@ async def cb_publish_students_execute(
     """Throttled personal result delivery to each linked student."""
     exam_id = int(callback.data.split(":")[2])
     bot = bot or getattr(callback, "bot", None)
+    teacher_id = await _actor_teacher_id(callback)
 
     async with async_session_factory() as session:
-        exam = await get_exam(session, exam_id=exam_id)
+        exam = await get_exam(session, exam_id=exam_id, teacher_id=teacher_id)
         if not exam:
             await callback.answer("❌ Imtihon topilmadi.")
             return
@@ -2606,8 +2753,11 @@ async def cb_publish_students_execute(
 async def cb_dashboard_clone(callback: CallbackQuery, state: FSMContext) -> None:
     """Clone an exam's layout, grading mode, and linked group and prompt for a new key."""
     source_exam_id = int(callback.data.split(":")[2])
+    teacher_id = await _actor_teacher_id(callback)
     async with async_session_factory() as session:
-        cloned = await clone_exam(session, source_exam_id=source_exam_id)
+        cloned = await clone_exam(
+            session, source_exam_id=source_exam_id, teacher_id=teacher_id
+        )
         if not cloned:
             await callback.answer("❌ Imtihon topilmadi.")
             return
@@ -2734,10 +2884,16 @@ async def process_admin_grant_target(
 
     target_id: int | None = None
     target_username: str | None = None
-    if raw.lstrip("-").isdigit():
-        target_id = int(raw)
-    elif raw.startswith("@") and len(raw) >= 3:
-        target_username = raw.lstrip("@").strip()
+    target_full_name: str | None = None
+    first_token, *rest_tokens = raw.split(maxsplit=1)
+    if first_token.lstrip("-").isdigit():
+        target_id = int(first_token)
+        if rest_tokens:
+            target_full_name = rest_tokens[0].strip() or None
+    elif first_token.startswith("@") and len(first_token) >= 3:
+        target_username = first_token.lstrip("@").strip()
+        if rest_tokens:
+            target_full_name = rest_tokens[0].strip() or None
     else:
         await message.answer(
             "⚠️ Noto'g'ri format. Raqamli Telegram ID (<code>123456789</code>) "
@@ -2750,8 +2906,17 @@ async def process_admin_grant_target(
             session,
             telegram_user_id=target_id,
             username=target_username,
+            full_name=target_full_name,
             role="teacher",
         )
+        if target_id is not None:
+            existing_teacher = await get_teacher(session, telegram_id=target_id)
+            if existing_teacher is None:
+                await create_teacher(
+                    session,
+                    telegram_id=target_id,
+                    full_name=target_full_name or f"Ustoz {target_id}",
+                )
         await session.commit()
 
     await state.clear()

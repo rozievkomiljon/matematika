@@ -16,6 +16,8 @@ import html
 import json
 import logging
 import os
+import re
+import tempfile
 import urllib.parse
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -23,37 +25,64 @@ from typing import Any
 
 import cv2
 import numpy as np
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile, status
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile, status
+from fastapi.responses import FileResponse, JSONResponse, Response
 from pydantic import BaseModel
 
 from app.config import settings
 from app.db.models import normalize_variant, parse_variant_label
 from app.db.session import async_session_factory, close_db, init_db
 from app.db.repository import (
+    compute_student_progress_deltas,
+    create_group,
     create_submission,
+    create_teacher,
+    delete_submission,
     get_exam,
     get_exam_answer_key,
+    get_exams_by_teacher,
     get_group,
     get_submission,
+    get_submission_for_teacher,
+    get_submissions_by_exam,
     get_teacher,
+    get_teachers,
+    is_user_allowed,
+    list_groups,
+    set_submission_telegram_file_id,
+    switch_submission_variant,
     update_submission_name_or_score,
+    update_submission_question,
 )
 from app.services.omr_engine import (
     warp_sheet,
     warp_document_fallback,
     decode_qr,
     classify_closed_questions,
+    crop_external_header_variant,
     crop_handwriting_regions,
     crop_uncertain_rows,
+    cross_check_variant_scores,
     annotate_and_save,
     read_image,
     SheetDetectionError,
 )
 from app.services.ocr_service import get_ocr_provider, full_sheet_to_grader_inputs
 from app.services.math_grader import grade_submission
+from app.services.rasch_service import (
+    compute_class_statistics,
+    compute_item_analysis,
+    compute_rasch_1pl,
+    is_milliy_sertifikat_45,
+    list_exam_questions,
+)
 from app.services.roster_matcher import match_student_name
-from app.services.cleanup_service import cleanup_old_files
+from app.services.cleanup_service import (
+    cleanup_old_files,
+    extract_telegram_file_id,
+    safe_remove_file,
+)
+from app.services.export_service import export_exam_excel
 
 
 logger = logging.getLogger(__name__)
@@ -97,7 +126,7 @@ def _validate_init_data(init_data: str, bot_token: str) -> dict[str, Any]:
     for chunk in init_data.split("&"):
         if "=" in chunk:
             k, v = chunk.split("=", 1)
-            parsed[k] = urllib.parse.unquote(v)
+            parsed[urllib.parse.unquote_plus(k)] = urllib.parse.unquote_plus(v)
 
     received_hash = parsed.pop("hash", "")
     if not received_hash:
@@ -106,7 +135,7 @@ def _validate_init_data(init_data: str, bot_token: str) -> dict[str, Any]:
     # Data-check-string: sorted key=value pairs joined by newline
     data_check_string = "\n".join(f"{k}={parsed[k]}" for k in sorted(parsed))
 
-    secret_key = hashlib.sha256(bot_token.encode()).digest()
+    secret_key = hmac.new(b"WebAppData", bot_token.encode(), hashlib.sha256).digest()
     computed_hash = hmac.new(secret_key, data_check_string.encode(), hashlib.sha256).hexdigest()
 
     if not hmac.compare_digest(computed_hash, received_hash):
@@ -121,6 +150,107 @@ def _validate_init_data(init_data: str, bot_token: str) -> dict[str, Any]:
     return parsed
 
 
+async def _authorize_webapp_teacher(init_data_parsed: dict[str, Any]) -> dict[str, Any]:
+    """Verify the Mini App caller is whitelisted and return their teacher metadata."""
+    user_obj = init_data_parsed.get("user_obj") or {}
+    raw_uid = user_obj.get("id")
+    if not raw_uid:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Telegram user ID missing in initData",
+        )
+    tg_uid = int(raw_uid)
+    username = user_obj.get("username")
+    full_name = " ".join(
+        p for p in [user_obj.get("first_name"), user_obj.get("last_name")] if p
+    ).strip() or f"Ustoz {tg_uid}"
+    admin_ids = settings.admin_ids_set
+    is_admin = tg_uid in admin_ids
+
+    async with async_session_factory() as session:
+        if admin_ids and not is_admin:
+            allowed = await is_user_allowed(
+                session, telegram_user_id=tg_uid, username=username
+            )
+            if not allowed:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="🔒 Bu tizim yopiq. Foydalanish uchun admin ruxsati kerak.",
+                )
+        teacher = await get_teacher(session, telegram_id=tg_uid)
+        if teacher is None:
+            teacher = await create_teacher(
+                session, telegram_id=tg_uid, full_name=full_name
+            )
+        await session.commit()
+        return {
+            "teacher_id": int(teacher.id),
+            "telegram_id": int(teacher.telegram_id),
+            "full_name": teacher.full_name,
+            "is_admin": is_admin,
+        }
+
+
+async def _resolve_webapp_actor(
+    request: Request | None = None,
+    init_data_override: str | None = None,
+    *,
+    fallback_first_teacher: bool = False,
+) -> dict[str, Any] | None:
+    """Resolve authenticated Mini App teacher from header/form ``initData``.
+
+    In ``DEV_MODE=True`` without ``initData``, uses ``X-Dev-Teacher-Id`` if
+    provided, or optionally falls back to the first teacher in DB when
+    ``fallback_first_teacher=True`` (for listing endpoints).
+    """
+    raw_init = (init_data_override or "").strip()
+    if not raw_init and request is not None:
+        raw_init = (request.headers.get("X-Telegram-Init-Data") or "").strip()
+
+    if raw_init:
+        try:
+            parsed = _validate_init_data(raw_init, settings.TELEGRAM_BOT_TOKEN)
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED, detail=str(exc)
+            )
+        return await _authorize_webapp_teacher(parsed)
+
+    if not settings.DEV_MODE:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="telegram_init_data is required",
+        )
+
+    dev_tid = (request.headers.get("X-Dev-Teacher-Id") or "").strip() if request else ""
+    async with async_session_factory() as session:
+        if dev_tid.isdigit():
+            t = await get_teacher(session, teacher_id=int(dev_tid))
+            if t is not None:
+                return {
+                    "teacher_id": int(t.id),
+                    "telegram_id": int(t.telegram_id),
+                    "full_name": t.full_name,
+                    "is_admin": int(t.telegram_id) in settings.admin_ids_set,
+                }
+        if fallback_first_teacher:
+            teachers = await get_teachers(session)
+            if teachers:
+                t = teachers[0]
+                return {
+                    "teacher_id": int(t.id),
+                    "telegram_id": int(t.telegram_id),
+                    "full_name": t.full_name,
+                    "is_admin": int(t.telegram_id) in settings.admin_ids_set,
+                }
+    return None
+
+
+def _safe_filename(title: str, fallback: str = "exam") -> str:
+    cleaned = re.sub(r'[\\/:*?"<>|\s]+', "_", (title or "").strip()).strip("_")
+    return cleaned or fallback
+
+
 # ---------------------------------------------------------------------------
 # Routes
 # ---------------------------------------------------------------------------
@@ -130,6 +260,7 @@ async def health() -> dict[str, str]:
     return {"status": "ok"}
 
 
+@app.get("/")
 @app.get("/scanner")
 async def scanner() -> FileResponse:
     """Serve the Telegram Mini App HTML."""
@@ -138,13 +269,356 @@ async def scanner() -> FileResponse:
     return FileResponse(INDEX_HTML, media_type="text/html")
 
 
+class GroupCreatePayload(BaseModel):
+    name: str
+    category: str = "Boshqa"
+    schedule_note: str | None = None
+    roster: list[str] = []
+
+
 class SubmissionPatch(BaseModel):
     student_name: str | None = None
     score: float | None = None
+    variant: str | None = None
+    question_updates: dict[str, str | bool] | None = None
+
+
+@app.get("/api/webapp/me")
+async def api_webapp_me(request: Request) -> JSONResponse:
+    actor = await _resolve_webapp_actor(request, fallback_first_teacher=True)
+    if actor is None:
+        return JSONResponse(
+            {
+                "teacher": {
+                    "teacher_id": None,
+                    "telegram_id": None,
+                    "full_name": "Dev Ustoz",
+                    "is_admin": False,
+                },
+                "dev_mode": bool(settings.DEV_MODE),
+            }
+        )
+    return JSONResponse({"teacher": actor, "dev_mode": bool(settings.DEV_MODE)})
+
+
+@app.get("/api/webapp/groups")
+async def api_webapp_groups(request: Request) -> JSONResponse:
+    actor = await _resolve_webapp_actor(request, fallback_first_teacher=True)
+    if actor is None:
+        return JSONResponse({"groups": []})
+    tid = int(actor["teacher_id"])
+    async with async_session_factory() as session:
+        groups = await list_groups(session, teacher_id=tid)
+        exams = await get_exams_by_teacher(session, teacher_id=tid)
+    exam_counts: dict[int, int] = {}
+    for ex in exams:
+        if ex.group_id is not None:
+            exam_counts[int(ex.group_id)] = exam_counts.get(int(ex.group_id), 0) + 1
+    return JSONResponse(
+        {
+            "groups": [
+                {
+                    "id": g.id,
+                    "name": g.name,
+                    "category": g.category or "Boshqa",
+                    "schedule_note": g.schedule_note,
+                    "student_count": len(g.roster_json or []),
+                    "exam_count": exam_counts.get(int(g.id), 0),
+                    "roster": list(g.roster_json or []),
+                }
+                for g in groups
+            ]
+        }
+    )
+
+
+@app.post("/api/webapp/groups")
+async def api_webapp_create_group(
+    request: Request, payload: GroupCreatePayload
+) -> JSONResponse:
+    actor = await _resolve_webapp_actor(request, fallback_first_teacher=True)
+    if actor is None:
+        raise HTTPException(status_code=400, detail="Teacher profile required")
+    name = (payload.name or "").strip()
+    if not name:
+        raise HTTPException(status_code=400, detail="Guruh nomi bo'sh bo'lmasligi kerak")
+    cleaned_roster = [r.strip() for r in (payload.roster or []) if r and r.strip()]
+    async with async_session_factory() as session:
+        grp = await create_group(
+            session,
+            teacher_id=int(actor["teacher_id"]),
+            name=name,
+            roster=cleaned_roster,
+            category=payload.category,
+            schedule_note=payload.schedule_note,
+        )
+        await session.commit()
+    return JSONResponse(
+        {
+            "id": grp.id,
+            "name": grp.name,
+            "category": grp.category or "Boshqa",
+            "schedule_note": grp.schedule_note,
+            "student_count": len(grp.roster_json or []),
+            "exam_count": 0,
+            "roster": list(grp.roster_json or []),
+        },
+        status_code=201,
+    )
+
+
+@app.get("/api/webapp/exams")
+async def api_webapp_exams(
+    request: Request, group_id: int | None = None
+) -> JSONResponse:
+    actor = await _resolve_webapp_actor(request, fallback_first_teacher=True)
+    if actor is None:
+        return JSONResponse({"exams": []})
+    tid = int(actor["teacher_id"])
+    async with async_session_factory() as session:
+        exams = await get_exams_by_teacher(session, teacher_id=tid)
+        if group_id is not None:
+            exams = [e for e in exams if e.group_id == group_id]
+        items = []
+        for ex in exams:
+            subs = await get_submissions_by_exam(session, exam_id=ex.id)
+            items.append(
+                {
+                    "id": ex.id,
+                    "title": ex.title,
+                    "group_id": ex.group_id,
+                    "group_name": ex.group_name,
+                    "is_rasch": is_milliy_sertifikat_45(ex),
+                    "variants": ex.available_variants,
+                    "closed_count": int(ex.closed_count or 0),
+                    "open_count": int(ex.open_count or 0),
+                    "submission_count": len(subs),
+                    "created_at": ex.created_at.isoformat() if ex.created_at else None,
+                }
+            )
+    return JSONResponse({"exams": items})
+
+
+@app.get("/api/webapp/exams/{exam_id}/results")
+async def api_webapp_exam_results(request: Request, exam_id: int) -> JSONResponse:
+    actor = await _resolve_webapp_actor(request)
+    tid = int(actor["teacher_id"]) if actor is not None else None
+    async with async_session_factory() as session:
+        exam = await get_exam(session, exam_id=exam_id)
+        if not exam:
+            raise HTTPException(status_code=404, detail="Imtihon topilmadi")
+        if tid is not None and int(exam.teacher_id) != tid:
+            raise HTTPException(
+                status_code=403,
+                detail="Bu imtihon boshqa o'qituvchiga tegishli.",
+            )
+        group = (
+            await get_group(session, group_id=exam.group_id) if exam.group_id else None
+        )
+        submissions = await get_submissions_by_exam(session, exam_id=exam_id)
+
+    use_rasch = is_milliy_sertifikat_45(exam)
+    answer_key = exam.answer_key_json or {}
+    variants_map = exam.get_variants_map() if hasattr(exam, "get_variants_map") else None
+    questions = list_exam_questions(answer_key)
+    class_stats = compute_class_statistics(submissions)
+    item_analysis = compute_item_analysis(
+        submissions, answer_key, variants_map=variants_map
+    )
+
+    rasch_data: dict[str, Any] | None = None
+    if use_rasch and submissions:
+        rasch_data = compute_rasch_1pl(
+            submissions, answer_key, variants_map=variants_map
+        )
+
+    rows: list[dict[str, Any]] = []
+    for sub in submissions:
+        ans_json = sub.answers_json if isinstance(sub.answers_json, dict) else {}
+        wrong_qs = [str(q) for q in (ans_json.get("wrong") or [])]
+        sub_var = normalize_variant(getattr(sub, "variant", "1"))
+        row: dict[str, Any] = {
+            "submission_id": sub.id,
+            "student_name": sub.student_name,
+            "raw_ocr_name": sub.raw_ocr_name,
+            "variant": sub_var,
+            "score": float(sub.score or 0.0),
+            "total": float(sub.total or 0.0),
+            "percentage": float(sub.percentage or 0.0),
+            "wrong_questions": wrong_qs,
+            "anomalies": list(sub.anomalies_json or []),
+            "answers": {
+                "closed": dict(ans_json.get("closed") or {}),
+                "open": dict(ans_json.get("open") or {}),
+            },
+            "needs_review": (
+                "noma" in (sub.student_name or "").lower()
+                or bool(sub.anomalies_json)
+                or bool(ans_json.get("variant_undetected"))
+            ),
+        }
+        if use_rasch and rasch_data is not None:
+            exp = rasch_data["per_submission"].get(sub.id, {})
+            row.update(
+                {
+                    "logit": round(float(exp.get("logit", 0.0)), 2),
+                    "z_score": round(float(exp.get("z_score", 0.0)), 2),
+                    "t_score": round(float(exp.get("t_score", 50.0)), 1),
+                    "grade": str(exp.get("grade", "Sertifikatsiz")),
+                    "gap_text": str(exp.get("gap_text", "—")),
+                    "reason_text": str(exp.get("reason_text", "—")),
+                    "tiers": exp.get("tiers") or {},
+                }
+            )
+        rows.append(row)
+
+    if use_rasch:
+        rows.sort(
+            key=lambda r: (float(r.get("t_score", 0.0)), r["score"]), reverse=True
+        )
+    else:
+        rows.sort(key=lambda r: (r["percentage"], r["score"]), reverse=True)
+    for idx, r in enumerate(rows, start=1):
+        r["rank"] = idx
+
+    avg_t_score = (
+        round(
+            sum(float(r.get("t_score", 0.0)) for r in rows) / len(rows), 1
+        )
+        if use_rasch and rows
+        else None
+    )
+
+    return JSONResponse(
+        {
+            "exam": {
+                "id": exam.id,
+                "title": exam.title,
+                "group_id": exam.group_id,
+                "group_name": exam.group_name,
+                "is_rasch": use_rasch,
+                "variants": exam.available_variants,
+                "roster": list(exam.roster_json or (group.roster_json if group else []) or []),
+                "questions": [
+                    {"q": q, "is_closed": is_c, "key": ans}
+                    for q, ans, is_c in questions
+                ],
+            },
+            "summary": {
+                "count": class_stats["count"],
+                "avg_score": round(
+                    sum(r["score"] for r in rows) / len(rows), 2
+                )
+                if rows
+                else 0.0,
+                "avg_pct": class_stats["mean_pct"],
+                "median_pct": class_stats["median_pct"],
+                "max_pct": class_stats["max_pct"],
+                "min_pct": class_stats["min_pct"],
+                "avg_t_score": avg_t_score,
+                "is_small_cohort": bool(
+                    rasch_data.get("is_small_cohort", True) if rasch_data else False
+                ),
+            },
+            "submissions": rows,
+            "hardest": item_analysis.get("hardest", []),
+        }
+    )
+
+
+@app.get("/api/webapp/exams/{exam_id}/export.xlsx")
+async def api_webapp_export_xlsx(request: Request, exam_id: int) -> Response:
+    actor = await _resolve_webapp_actor(request)
+    tid = int(actor["teacher_id"]) if actor is not None else None
+    async with async_session_factory() as session:
+        exam = await get_exam(session, exam_id=exam_id)
+        if not exam:
+            raise HTTPException(status_code=404, detail="Imtihon topilmadi")
+        if tid is not None and int(exam.teacher_id) != tid:
+            raise HTTPException(
+                status_code=403,
+                detail="Bu imtihon boshqa o'qituvchiga tegishli.",
+            )
+        submissions = await get_submissions_by_exam(session, exam_id=exam_id)
+        progress_deltas = await compute_student_progress_deltas(
+            session, exam_id=exam_id
+        )
+
+    safe_title = _safe_filename(exam.title, fallback=f"exam_{exam_id}")
+    with tempfile.TemporaryDirectory(prefix="titul_webapp_xlsx_") as tmpdir:
+        out_path = os.path.join(tmpdir, f"{safe_title}_natijalar.xlsx")
+        await asyncio.to_thread(
+            export_exam_excel,
+            exam,
+            submissions,
+            out_path,
+            progress_deltas=progress_deltas,
+        )
+        xlsx_bytes = Path(out_path).read_bytes()
+
+    return Response(
+        content=xlsx_bytes,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={
+            "Content-Disposition": f'attachment; filename="{safe_title}_natijalar.xlsx"'
+        },
+    )
+
+
+@app.post("/api/webapp/exams/{exam_id}/send-excel")
+async def api_webapp_send_excel_to_bot(request: Request, exam_id: int) -> JSONResponse:
+    actor = await _resolve_webapp_actor(request)
+    tid = int(actor["teacher_id"]) if actor is not None else None
+    async with async_session_factory() as session:
+        exam = await get_exam(session, exam_id=exam_id)
+        if not exam:
+            raise HTTPException(status_code=404, detail="Imtihon topilmadi")
+        if tid is not None and int(exam.teacher_id) != tid:
+            raise HTTPException(
+                status_code=403,
+                detail="Bu imtihon boshqa o'qituvchiga tegishli.",
+            )
+        teacher = await get_teacher(session, teacher_id=exam.teacher_id)
+        submissions = await get_submissions_by_exam(session, exam_id=exam_id)
+        progress_deltas = await compute_student_progress_deltas(
+            session, exam_id=exam_id
+        )
+
+    if not teacher or not settings.TELEGRAM_BOT_TOKEN:
+        raise HTTPException(status_code=400, detail="Telegram bot sozlanmagan")
+
+    safe_title = _safe_filename(exam.title, fallback=f"exam_{exam_id}")
+    with tempfile.TemporaryDirectory(prefix="titul_webapp_send_") as tmpdir:
+        out_path = os.path.join(tmpdir, f"{safe_title}_natijalar.xlsx")
+        await asyncio.to_thread(
+            export_exam_excel,
+            exam,
+            submissions,
+            out_path,
+            progress_deltas=progress_deltas,
+        )
+        xlsx_bytes = Path(out_path).read_bytes()
+
+    from aiogram import Bot
+    from aiogram.types import BufferedInputFile
+
+    bot = Bot(token=settings.TELEGRAM_BOT_TOKEN)
+    try:
+        await bot.send_document(
+            chat_id=int(teacher.telegram_id),
+            document=BufferedInputFile(
+                xlsx_bytes, filename=f"{safe_title}_natijalar.xlsx"
+            ),
+            caption=f"📥 {exam.title} — Excel natijalar ({len(submissions)} ta ish)",
+        )
+    finally:
+        await bot.session.close()
+    return JSONResponse({"sent": True, "count": len(submissions)})
 
 
 @app.post("/api/scan")
 async def api_scan(
+    request: Request,
     file: UploadFile = File(...),
     exam_id: str = Form(...),
     telegram_init_data: str = Form(default=""),
@@ -152,13 +626,10 @@ async def api_scan(
     """Accept a photographed answer sheet, run the OMR pipeline, save the
     submission, push the annotated document to Telegram, and return JSON."""
     # --- Validate initData (skip in DEV_MODE) ------------------------------
-    if not settings.DEV_MODE:
-        try:
-            _validate_init_data(telegram_init_data, settings.TELEGRAM_BOT_TOKEN)
-        except ValueError as exc:
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED, detail=str(exc)
-            )
+    actor = await _resolve_webapp_actor(
+        request, init_data_override=telegram_init_data
+    )
+    actor_teacher_id = int(actor["teacher_id"]) if actor is not None else None
 
     # --- Read exam ---------------------------------------------------------
     try:
@@ -168,6 +639,13 @@ async def api_scan(
 
     async with async_session_factory() as session:
         exam = await get_exam(session, exam_id=exam_id_int)
+        if not exam:
+            raise HTTPException(status_code=404, detail="Exam not found")
+        if actor_teacher_id is not None and int(exam.teacher_id) != actor_teacher_id:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Bu imtihon boshqa o'qituvchiga tegishli.",
+            )
         group = (
             await get_group(session, group_id=exam.group_id)
             if exam and exam.group_id
@@ -322,19 +800,56 @@ async def api_scan(
                 cv2.imencode, ".jpg", warped, [int(cv2.IMWRITE_JPEG_QUALITY), 90]
             )
             warped_bytes = buf.tobytes() if ok else contents
-            full_result = await provider.extract_full_sheet(
-                warped_bytes, exam.sections_json or [], answer_key
-            )
+            import inspect
+
+            closed_k = list((answer_key.get("closed") or {}).keys()) if isinstance(answer_key, dict) else []
+            open_k = list((answer_key.get("open") or {}).keys()) if isinstance(answer_key, dict) else []
+            sig = inspect.signature(provider.extract_full_sheet)
+            if "closed_questions" in sig.parameters and "open_questions" in sig.parameters:
+                full_result = await provider.extract_full_sheet(
+                    warped_bytes,
+                    exam.sections_json or [],
+                    answer_key,
+                    closed_questions=closed_k,
+                    open_questions=open_k,
+                )
+            else:
+                full_result = await provider.extract_full_sheet(
+                    warped_bytes, exam.sections_json or [], answer_key
+                )
             parsed_ocr_v = parse_variant_label(
                 full_result.get("variant") if isinstance(full_result, dict) else None
             )
-            if parsed_ocr_v and exam.has_variant(parsed_ocr_v):
-                detected_variant = parsed_ocr_v
-            elif exam.has_multiple_variants:
-                detected_variant = "1"
-                variant_undetected = True
-            answer_key = get_exam_answer_key(exam, detected_variant)
+            if parsed_ocr_v is None and exam.has_multiple_variants and hasattr(
+                provider, "extract_header_variant"
+            ):
+                hdr_crop = await asyncio.to_thread(
+                    crop_external_header_variant, warped, top_ratio=0.36
+                )
+                if hdr_crop:
+                    try:
+                        parsed_ocr_v = await provider.extract_header_variant(hdr_crop)
+                    except Exception:  # noqa: BLE001
+                        pass
             closed_result, ocr_result = full_sheet_to_grader_inputs(full_result)
+            if exam.has_multiple_variants:
+                xcheck = cross_check_variant_scores(
+                    closed_result,
+                    exam.get_variants_map(),
+                    open_result=ocr_result,
+                    detected_variant=parsed_ocr_v,
+                    detected_source="full_ocr" if parsed_ocr_v else "none",
+                    detection_confidence=float(
+                        (full_result or {}).get("variant_confidence", 0.85) or 0.85
+                    )
+                    if parsed_ocr_v
+                    else 0.0,
+                )
+                detected_variant = xcheck["selected_variant"]
+                variant_undetected = bool(xcheck["variant_undetected"])
+            elif parsed_ocr_v and exam.has_variant(parsed_ocr_v):
+                detected_variant = parsed_ocr_v
+            answer_key = get_exam_answer_key(exam, detected_variant)
     except RuntimeError as exc:
         raise HTTPException(status_code=502, detail=str(exc))
     except (SheetDetectionError, cv2.error) as exc:
@@ -422,55 +937,107 @@ async def api_scan(
             from aiogram import Bot
             from aiogram.client.default import DefaultBotProperties
             from aiogram.enums import ParseMode
-            from aiogram.types import FSInputFile
+            from aiogram.types import BufferedInputFile
 
             bot = Bot(
                 token=settings.TELEGRAM_BOT_TOKEN,
                 default=DefaultBotProperties(parse_mode=ParseMode.HTML),
             )
-            await bot.send_document(
+            sent_msg = await bot.send_document(
                 chat_id=teacher_chat_id,
-                document=FSInputFile(saved_path, filename=renamed_filename),
+                document=BufferedInputFile(
+                    Path(saved_path).read_bytes(), filename=renamed_filename
+                ),
                 caption=(
                     f"📄 Yangi skan: {html.escape(student_name)}\n"
                     f"🎯 Ball: {score:g}/{total:g} ({pct}%)"
                 ),
             )
+            fid = extract_telegram_file_id(sent_msg)
+            if fid:
+                async with async_session_factory() as session:
+                    await set_submission_telegram_file_id(
+                        session, submission_id=submission_id, telegram_file_id=fid
+                    )
+                    await session.commit()
+                safe_remove_file(saved_path)
             await bot.session.close()
         except Exception:  # noqa: BLE001 — Telegram push is best-effort
             pass
 
+    is_rasch = is_milliy_sertifikat_45(exam)
     return JSONResponse(
         {
             "submission_id": submission_id,
+            "exam_id": exam_id_int,
             "student_name": student_name,
             "variant": detected_variant,
             "variant_undetected": variant_undetected,
             "score": score,
             "total": total,
             "percentage": pct,
+            "is_rasch": is_rasch,
             "renamed_filename": renamed_filename,
             "wrong_questions": grading_result.get("wrong_questions", []),
             "anomalies": grading_result.get("anomalies", []),
+            "answers": {
+                "closed": saved_answers["closed"],
+                "open": saved_answers["open"],
+            },
         }
     )
 
 
 @app.patch("/api/submissions/{submission_id}")
 async def api_patch_submission(
-    submission_id: int, patch: SubmissionPatch
+    request: Request, submission_id: int, patch: SubmissionPatch
 ) -> JSONResponse:
-    """Update student_name and/or score, re-render the annotated banner and
-    auto-renamed filename, then return the updated submission JSON."""
+    """Update student_name, score, variant, or individual question answers."""
+    actor = await _resolve_webapp_actor(request)
+    tid = int(actor["teacher_id"]) if actor is not None else None
+
     async with async_session_factory() as session:
-        submission = await update_submission_name_or_score(
-            session,
-            submission_id=submission_id,
-            student_name=patch.student_name,
-            score=patch.score,
-        )
+        submission = await get_submission(session, submission_id=submission_id)
         if not submission:
             raise HTTPException(status_code=404, detail="Submission not found")
+        exam = await get_exam(session, exam_id=submission.exam_id)
+        if tid is not None and (not exam or int(exam.teacher_id) != tid):
+            raise HTTPException(
+                status_code=403, detail="Bu ish boshqa o'qituvchiga tegishli."
+            )
+
+        if patch.variant is not None:
+            submission = await switch_submission_variant(
+                session,
+                submission_id=submission_id,
+                target_variant=normalize_variant(patch.variant),
+            )
+        if patch.question_updates:
+            for q_label, val in patch.question_updates.items():
+                if isinstance(val, bool):
+                    submission = await update_submission_question(
+                        session,
+                        submission_id=submission_id,
+                        question=str(q_label),
+                        correct=val,
+                    )
+                else:
+                    submission = await update_submission_question(
+                        session,
+                        submission_id=submission_id,
+                        question=str(q_label),
+                        answer=str(val),
+                    )
+        if patch.student_name is not None or patch.score is not None:
+            submission = await update_submission_name_or_score(
+                session,
+                submission_id=submission_id,
+                student_name=patch.student_name,
+                score=patch.score,
+            )
+        if not submission:
+            raise HTTPException(status_code=404, detail="Submission not found")
+
         exam = await get_exam(session, exam_id=submission.exam_id)
         template_map = exam.template_map_json if exam else {}
         await session.commit()
@@ -484,48 +1051,73 @@ async def api_patch_submission(
         total = float(submission.total)
         pct = float(submission.percentage)
         anomalies = submission.anomalies_json or []
+        ans_json = submission.answers_json if isinstance(submission.answers_json, dict) else {}
+        wrong_questions = [str(x) for x in (ans_json.get("wrong") or [])]
 
-    # Re-render annotated image (outside session)
-    output_dir = os.path.dirname(annotated_image_path) or "uploads/annotated"
-    os.makedirs(output_dir, exist_ok=True)
-
-    base = np.zeros((1754, 1240, 3), dtype=np.uint8)
+    # Re-render annotated image only when a local canvas already exists (Zero-Disk safe)
+    saved_path = annotated_image_path or ""
+    renamed_filename = submission.renamed_filename
     if annotated_image_path and os.path.exists(annotated_image_path):
+        output_dir = os.path.dirname(annotated_image_path) or "uploads/annotated"
+        os.makedirs(output_dir, exist_ok=True)
         loaded = read_image(annotated_image_path)
         if loaded is not None:
-            base = loaded
-
-    saved_path, renamed_filename = annotate_and_save(
-        base,
-        template_map or {},
-        {
-            "score": score,
-            "total": total,
-            "percentage": pct,
-            "answers": {},
-            "anomalies": anomalies,
-            "variant": sub_variant,
-        },
-        student_name,
-        output_dir,
-    )
-
-    # Persist updated paths in a fresh session
-    async with async_session_factory() as session:
-        submission = await get_submission(session, submission_id=sub_id)
-        submission.annotated_image_path = saved_path
-        submission.renamed_filename = renamed_filename
-        await session.commit()
-        await session.refresh(submission)
+            is_ext = bool(ans_json.get("is_external"))
+            saved_path, renamed_filename = annotate_and_save(
+                loaded,
+                {} if is_ext else (template_map or {}),
+                {
+                    "score": score,
+                    "total": total,
+                    "percentage": pct,
+                    "answers": {},
+                    "anomalies": anomalies,
+                    "variant": sub_variant,
+                },
+                student_name,
+                output_dir,
+                is_external=is_ext,
+            )
+            async with async_session_factory() as session:
+                db_sub = await get_submission(session, submission_id=sub_id)
+                if db_sub:
+                    db_sub.annotated_image_path = saved_path
+                    db_sub.renamed_filename = renamed_filename
+                    await session.commit()
 
     return JSONResponse(
         {
-            "submission_id": submission.id,
-            "student_name": submission.student_name,
+            "submission_id": sub_id,
+            "student_name": student_name,
+            "variant": sub_variant,
             "score": score,
             "total": total,
             "percentage": pct,
+            "wrong_questions": wrong_questions,
+            "answers": {
+                "closed": dict(ans_json.get("closed") or {}),
+                "open": dict(ans_json.get("open") or {}),
+            },
             "renamed_filename": renamed_filename,
             "annotated_image_path": saved_path,
         }
     )
+
+
+@app.delete("/api/submissions/{submission_id}")
+async def api_delete_submission(request: Request, submission_id: int) -> JSONResponse:
+    actor = await _resolve_webapp_actor(request)
+    tid = int(actor["teacher_id"]) if actor is not None else None
+    async with async_session_factory() as session:
+        sub = await get_submission(session, submission_id=submission_id)
+        if not sub:
+            raise HTTPException(status_code=404, detail="Submission not found")
+        exam = await get_exam(session, exam_id=sub.exam_id)
+        if tid is not None and (not exam or int(exam.teacher_id) != tid):
+            raise HTTPException(
+                status_code=403, detail="Bu ish boshqa o'qituvchiga tegishli."
+            )
+        safe_remove_file(sub.annotated_image_path, sub.raw_image_path)
+        await delete_submission(session, submission_id=submission_id)
+        await session.commit()
+    return JSONResponse({"deleted": True, "submission_id": submission_id})
