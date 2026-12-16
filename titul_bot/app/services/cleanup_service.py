@@ -4,12 +4,47 @@ from __future__ import annotations
 
 import os
 import time
-from typing import Iterable
+from typing import Any, Iterable
+
+
+def safe_remove_file(*paths: str | os.PathLike | None) -> int:
+    """Safely remove one or more local files if present. Never raises on OS errors."""
+    removed = 0
+    seen: set[str] = set()
+    for raw in paths:
+        if not raw:
+            continue
+        p = str(raw)
+        if p in seen:
+            continue
+        seen.add(p)
+        try:
+            if os.path.isfile(p):
+                os.remove(p)
+                removed += 1
+        except OSError:  # noqa: BLE001 - best-effort cleanup
+            pass
+    return removed
+
+
+def extract_telegram_file_id(sent_msg: Any) -> str | None:
+    """Extract Telegram cloud ``file_id`` from a sent ``Message`` (document or photo)."""
+    if sent_msg is None:
+        return None
+    doc = getattr(sent_msg, "document", None)
+    if doc is not None and getattr(doc, "file_id", None):
+        return str(doc.file_id)
+    photos = getattr(sent_msg, "photo", None)
+    if isinstance(photos, (list, tuple)) and photos:
+        last = photos[-1]
+        if getattr(last, "file_id", None):
+            return str(last.file_id)
+    return None
 
 
 def cleanup_old_files(
     directories: Iterable[str] = ("uploads", "exports"),
-    max_age_days: int = 30,
+    max_age_days: int = 1,
 ) -> int:
     """Delete files older than ``max_age_days`` inside ``directories``.
 

@@ -540,6 +540,7 @@ async def create_submission(
     raw_image_path: str = "",
     annotated_image_path: str = "",
     renamed_filename: str | None = None,
+    telegram_file_id: str | None = None,
 ) -> Submission:
     percentage = round((score / total) * 100, 2) if total > 0 else 0.0
     if renamed_filename is None:
@@ -558,8 +559,25 @@ async def create_submission(
         raw_image_path=raw_image_path,
         annotated_image_path=annotated_image_path,
         renamed_filename=renamed_filename,
+        telegram_file_id=telegram_file_id,
     )
     session.add(submission)
+    await session.flush()
+    await session.refresh(submission)
+    return submission
+
+
+async def set_submission_telegram_file_id(
+    session: AsyncSession,
+    *,
+    submission_id: int,
+    telegram_file_id: str | None,
+) -> Submission | None:
+    """Persist Telegram cloud ``file_id`` for a submission's annotated sheet."""
+    submission = await get_submission(session, submission_id=submission_id)
+    if submission is None:
+        return None
+    submission.telegram_file_id = (telegram_file_id or "").strip() or None
     await session.flush()
     await session.refresh(submission)
     return submission

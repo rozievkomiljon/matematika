@@ -1045,6 +1045,26 @@ def export_exam_excel(
 # ---------------------------------------------------------------------------
 
 
+def _unique_zip_arcname(
+    sub: Any, source_hint: str, used: set[str]
+) -> str:
+    """Build a canonical, deduplicated archive filename for a submission."""
+    source_ext = os.path.splitext(sub.renamed_filename or source_hint)[1] or ".jpg"
+    canonical = build_renamed_filename(
+        float(sub.score or 0),
+        float(sub.total or 0),
+        str(sub.student_name or "Noma'lum"),
+    )
+    stem = os.path.splitext(canonical)[0]
+    arcname = f"{stem}{source_ext}"
+    counter = 2
+    while arcname in used:
+        arcname = f"{stem} ({counter}){source_ext}"
+        counter += 1
+    used.add(arcname)
+    return arcname
+
+
 def export_exam_zip(
     exam: Any, submissions: list[Any], output_path: str | os.PathLike
 ) -> str:
@@ -1062,21 +1082,86 @@ def export_exam_zip(
             if not path or not os.path.exists(path):
                 continue
 
-            source_ext = os.path.splitext(sub.renamed_filename or path)[1] or ".jpg"
-            canonical = build_renamed_filename(
-                float(sub.score or 0),
-                float(sub.total or 0),
-                str(sub.student_name or "Noma'lum"),
-            )
-            stem = os.path.splitext(canonical)[0]
-            arcname = f"{stem}{source_ext}"
-            counter = 2
-            while arcname in used:
-                arcname = f"{stem} ({counter}){source_ext}"
-                counter += 1
-            used.add(arcname)
+            arcname = _unique_zip_arcname(sub, path, used)
             zf.write(path, arcname=arcname)
     return output_path
+
+
+async def _download_telegram_file_to_path(
+    bot: Any, file_id: str, destination: str
+) -> bool:
+    """Download a Telegram cloud file by ``file_id`` into ``destination``."""
+    try:
+        if hasattr(bot, "download"):
+            await bot.download(file_id, destination=destination)
+            if os.path.exists(destination) and os.path.getsize(destination) > 0:
+                return True
+    except Exception:  # noqa: BLE001 - fall back to get_file + download_file
+        pass
+
+    try:
+        file_info = await bot.get_file(file_id)
+        file_path = getattr(file_info, "file_path", None)
+        if not file_path:
+            return False
+        buf = await bot.download_file(file_path)
+        raw = buf.read() if hasattr(buf, "read") else bytes(buf)
+        if not raw:
+            return False
+        with open(destination, "wb") as fh:
+            fh.write(raw)
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+async def export_exam_zip_async(
+    exam: Any,
+    submissions: list[Any],
+    output_path: str | os.PathLike,
+    *,
+    bot: Any = None,
+) -> tuple[str, int]:
+    """Build a ZIP of annotated sheets using local files or on-demand Telegram ``file_id``s.
+
+    Any files fetched from Telegram cloud storage are written into a
+    ``tempfile.TemporaryDirectory`` that is guaranteed to be removed before
+    this function returns, keeping the VPS disk clean.
+
+    Returns ``(output_path, added_count)``.
+    """
+    import tempfile
+
+    output_path = str(output_path)
+    used: set[str] = set()
+    added = 0
+
+    with tempfile.TemporaryDirectory(prefix="titul_zip_dl_") as tmpdir:
+        with zipfile.ZipFile(output_path, "w", zipfile.ZIP_DEFLATED) as zf:
+            for idx, sub in enumerate(submissions):
+                local_path = getattr(sub, "annotated_image_path", None) or ""
+                if local_path and os.path.exists(local_path):
+                    arcname = _unique_zip_arcname(sub, local_path, used)
+                    zf.write(local_path, arcname=arcname)
+                    added += 1
+                    continue
+
+                file_id = (getattr(sub, "telegram_file_id", None) or "").strip()
+                if file_id and bot is not None:
+                    ext = (
+                        os.path.splitext(
+                            getattr(sub, "renamed_filename", None) or ".jpg"
+                        )[1]
+                        or ".jpg"
+                    )
+                    tmp_file = os.path.join(tmpdir, f"sub_{idx}{ext}")
+                    ok = await _download_telegram_file_to_path(bot, file_id, tmp_file)
+                    if ok:
+                        arcname = _unique_zip_arcname(sub, tmp_file, used)
+                        zf.write(tmp_file, arcname=arcname)
+                        added += 1
+
+    return output_path, added
 
 
 # ---------------------------------------------------------------------------

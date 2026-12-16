@@ -428,10 +428,7 @@ def test_multipage_pdf_streaming_and_auto_excel_delivery(tmp_path):
                 and c.document.filename.endswith(".xlsx")
             ]
             assert len(excel_docs) == 1
-            xlsx_path = excel_docs[0].document.path
-            assert os.path.exists(xlsx_path)
-
-            wb = openpyxl.load_workbook(xlsx_path)
+            wb = openpyxl.load_workbook(io.BytesIO(excel_docs[0].document.data))
             ws = wb["Natijalar"]
             headers = [ws.cell(row=1, column=c).value for c in range(1, ws.max_column + 1)]
             var_col = headers.index("Variant") + 1

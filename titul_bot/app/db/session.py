@@ -53,6 +53,7 @@ SCHEMA_COLUMN_MIGRATIONS: tuple[tuple[str, str, str, str], ...] = (
         "VARCHAR(16) NOT NULL DEFAULT '1'",
         "VARCHAR(16) NOT NULL DEFAULT '1'",
     ),
+    ("submissions", "telegram_file_id", "VARCHAR(255)", "VARCHAR(255)"),
 )
 
 

@@ -560,8 +560,7 @@ def test_bot_multi_variant_end_to_end_creation_pdf_autodetect_and_toggle(monkeyp
             doc_all = next(c for c in calls_all if isinstance(c, SendDocument))
             assert "V1_V2" in doc_all.document.filename
             assert "2 sahifa" in doc_all.caption
-            with open(doc_all.document.path, "rb") as fh:
-                assert _count_pdf_pages(fh.read()) == 2
+            assert _count_pdf_pages(doc_all.document.data) == 2
 
             async with async_session_factory() as session:
                 exam = await get_exam(session, exam_id=exam_id)

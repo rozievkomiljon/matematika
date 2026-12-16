@@ -14,6 +14,8 @@ import json
 import logging
 import os
 import re
+import tempfile
+from pathlib import Path
 from typing import Any
 
 from aiogram import F, Router
@@ -27,7 +29,6 @@ from aiogram.fsm.context import FSMContext
 from aiogram.types import (
     BufferedInputFile,
     CallbackQuery,
-    FSInputFile,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     Message,
@@ -68,7 +69,11 @@ from app.services.answer_key_parser import (
     parse_answer_key_text as _parse_answer_key_text,
     parse_multi_variant_key_text as _parse_multi_variant_key_text,
 )
-from app.services.cleanup_service import get_storage_usage
+from app.services.cleanup_service import (
+    extract_telegram_file_id,
+    get_storage_usage,
+    safe_remove_file,
+)
 from app.db.session import async_session_factory
 from app.db.repository import (
     create_teacher,
@@ -101,6 +106,7 @@ from app.db.repository import (
     get_submissions_by_exam,
     get_review_queue,
     compute_student_progress_deltas,
+    set_submission_telegram_file_id,
 )
 from app.services.rasch_service import compute_rasch_1pl, is_milliy_sertifikat_45
 from app.services.roster_matcher import (
@@ -1337,9 +1343,7 @@ async def _finalize_exam(
     """Create the exam record, generate PDF + template_map, and show dashboard."""
     teacher = await _ensure_teacher(message.from_user.id, message.from_user.full_name or "")
 
-    os.makedirs("uploads/pdfs", exist_ok=True)
     safe_title = _safe_filename(data["title"], fallback="exam")
-    output_path = os.path.join("uploads", "pdfs", f"exam_{safe_title}_sheet.pdf")
 
     async with async_session_factory() as session:
         linked_chat = None
@@ -1368,16 +1372,18 @@ async def _finalize_exam(
         available_variants = exam.available_variants
         tg_status = "✅ Ulangan" if linked_chat is not None else "➖ Ulanmagan"
 
-    # Generate PDF + template_map
+    # Compute template_map inside a temp dir so no PDF lingers on disk
     try:
-        template_map = generate_exam_sheet(
-            exam_id=exam_id,
-            title=data["title"],
-            group_name=data.get("group_name") or "",
-            sections=data.get("sections_json", []),
-            output_pdf_path=output_path,
-            variant="1",
-        )
+        with tempfile.TemporaryDirectory(prefix="titul_pdf_") as tmpdir:
+            output_path = os.path.join(tmpdir, f"exam_{safe_title}_sheet.pdf")
+            template_map = generate_exam_sheet(
+                exam_id=exam_id,
+                title=data["title"],
+                group_name=data.get("group_name") or "",
+                sections=data.get("sections_json", []),
+                output_pdf_path=output_path,
+                variant="1",
+            )
         async with async_session_factory() as session:
             exam = await get_exam(session, exam_id=exam_id)
             if exam:
@@ -1440,47 +1446,49 @@ async def cb_dashboard_open(callback: CallbackQuery, state: FSMContext) -> None:
 async def _send_exam_pdf(
     callback: CallbackQuery, exam: Any, target: str = "1"
 ) -> None:
-    """Generate and send single-variant or combined multi-page PDF."""
+    """Generate and send single-variant or combined multi-page PDF without leaving files on disk."""
     exam_id = int(exam.id)
-    os.makedirs("uploads/pdfs", exist_ok=True)
     safe_base = _safe_filename(exam.title, fallback=f"exam_{exam_id}")
 
-    if target == "all":
-        variants_to_print = list(exam.available_variants)
-        for v in ("1", "2"):
-            if v not in variants_to_print:
-                variants_to_print.append(v)
-        variants_to_print = sorted(set(variants_to_print), key=int)
-        tag = "_".join(f"V{v}" for v in variants_to_print)
-        output_path = os.path.join("uploads", "pdfs", f"exam_{exam_id}_{tag}.pdf")
-        template_map = generate_multi_variant_sheets(
-            exam_id=exam_id,
-            title=exam.title,
-            group_name=exam.group_name or "",
-            sections=exam.sections_json or [],
-            output_pdf_path=output_path,
-            variants=variants_to_print,
-        )
-        safe_pdf_name = f"{safe_base}_{tag}.pdf"
-        combo = " + ".join(f"V{v}" for v in variants_to_print)
-        caption = f"📚 Titul varaq PDF ({combo}, {len(variants_to_print)} sahifa) tayyor."
-    else:
-        v_norm = normalize_variant(target)
-        output_path = os.path.join("uploads", "pdfs", f"exam_{exam_id}_V{v_norm}.pdf")
-        template_map = generate_exam_sheet(
-            exam_id=exam_id,
-            title=exam.title,
-            group_name=exam.group_name or "",
-            sections=exam.sections_json or [],
-            output_pdf_path=output_path,
-            variant=v_norm,
-        )
-        safe_pdf_name = (
-            f"{safe_base}_V{v_norm}.pdf"
-            if exam.has_multiple_variants or v_norm != "1"
-            else f"{safe_base}.pdf"
-        )
-        caption = f"📄 Variant {v_norm} titul varaq PDF tayyor."
+    with tempfile.TemporaryDirectory(prefix="titul_pdf_") as tmpdir:
+        if target == "all":
+            variants_to_print = list(exam.available_variants)
+            for v in ("1", "2"):
+                if v not in variants_to_print:
+                    variants_to_print.append(v)
+            variants_to_print = sorted(set(variants_to_print), key=int)
+            tag = "_".join(f"V{v}" for v in variants_to_print)
+            output_path = os.path.join(tmpdir, f"exam_{exam_id}_{tag}.pdf")
+            template_map = generate_multi_variant_sheets(
+                exam_id=exam_id,
+                title=exam.title,
+                group_name=exam.group_name or "",
+                sections=exam.sections_json or [],
+                output_pdf_path=output_path,
+                variants=variants_to_print,
+            )
+            safe_pdf_name = f"{safe_base}_{tag}.pdf"
+            combo = " + ".join(f"V{v}" for v in variants_to_print)
+            caption = f"📚 Titul varaq PDF ({combo}, {len(variants_to_print)} sahifa) tayyor."
+        else:
+            v_norm = normalize_variant(target)
+            output_path = os.path.join(tmpdir, f"exam_{exam_id}_V{v_norm}.pdf")
+            template_map = generate_exam_sheet(
+                exam_id=exam_id,
+                title=exam.title,
+                group_name=exam.group_name or "",
+                sections=exam.sections_json or [],
+                output_pdf_path=output_path,
+                variant=v_norm,
+            )
+            safe_pdf_name = (
+                f"{safe_base}_V{v_norm}.pdf"
+                if exam.has_multiple_variants or v_norm != "1"
+                else f"{safe_base}.pdf"
+            )
+            caption = f"📄 Variant {v_norm} titul varaq PDF tayyor."
+
+        pdf_bytes = Path(output_path).read_bytes()
 
     async with async_session_factory() as session:
         db_exam = await get_exam(session, exam_id=exam_id)
@@ -1490,7 +1498,7 @@ async def _send_exam_pdf(
 
     if callback.message is not None:
         await callback.message.answer_document(
-            FSInputFile(output_path, filename=safe_pdf_name),
+            BufferedInputFile(pdf_bytes, filename=safe_pdf_name),
             caption=caption,
         )
 
@@ -2529,16 +2537,34 @@ async def cb_publish_students_execute(
             rasch_explanation=rasch_per_sub.get(getattr(sub, "id", None)),
         )
         img_path = sub.annotated_image_path or ""
+        cached_file_id = (getattr(sub, "telegram_file_id", None) or "").strip() or None
         try:
-            if img_path and os.path.exists(img_path):
+            if cached_file_id:
                 await bot.send_document(
                     chat_id=int(student.telegram_user_id),
-                    document=FSInputFile(
-                        img_path,
+                    document=cached_file_id,
+                    caption=caption,
+                )
+            elif img_path and os.path.exists(img_path):
+                img_bytes = Path(img_path).read_bytes()
+                sent_msg = await bot.send_document(
+                    chat_id=int(student.telegram_user_id),
+                    document=BufferedInputFile(
+                        img_bytes,
                         filename=sub.renamed_filename or os.path.basename(img_path),
                     ),
                     caption=caption,
                 )
+                new_fid = extract_telegram_file_id(sent_msg)
+                if new_fid:
+                    async with async_session_factory() as session:
+                        await set_submission_telegram_file_id(
+                            session,
+                            submission_id=int(sub.id),
+                            telegram_file_id=new_fid,
+                        )
+                        await session.commit()
+                safe_remove_file(img_path, getattr(sub, "raw_image_path", None))
             else:
                 await bot.send_message(
                     chat_id=int(student.telegram_user_id),
@@ -2592,19 +2618,19 @@ async def cb_dashboard_clone(callback: CallbackQuery, state: FSMContext) -> None
         cloned_sections = list(cloned.sections_json or [])
         grading_line = _format_grading_mode_line(cloned)
 
-    # Pre-generate matching A4 template_map so PDF & scanning work immediately
+    # Pre-generate matching A4 template_map in a temp dir so uploads/pdfs stays clean
     try:
-        os.makedirs("uploads/pdfs", exist_ok=True)
         safe_title = _safe_filename(cloned_title, fallback=f"exam_{cloned_id}")
-        out_pdf = os.path.join("uploads", "pdfs", f"exam_{cloned_id}_{safe_title}.pdf")
-        template_map = generate_exam_sheet(
-            exam_id=cloned_id,
-            title=cloned_title,
-            group_name=cloned_group if cloned_group != "—" else "",
-            sections=cloned_sections,
-            output_pdf_path=out_pdf,
-            variant="1",
-        )
+        with tempfile.TemporaryDirectory(prefix="titul_pdf_") as tmpdir:
+            out_pdf = os.path.join(tmpdir, f"exam_{cloned_id}_{safe_title}.pdf")
+            template_map = generate_exam_sheet(
+                exam_id=cloned_id,
+                title=cloned_title,
+                group_name=cloned_group if cloned_group != "—" else "",
+                sections=cloned_sections,
+                output_pdf_path=out_pdf,
+                variant="1",
+            )
         async with async_session_factory() as session:
             db_ex = await get_exam(session, exam_id=cloned_id)
             if db_ex:

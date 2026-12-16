@@ -8,13 +8,15 @@ from __future__ import annotations
 import asyncio
 import os
 import re
+import tempfile
+from pathlib import Path
 from typing import Any
 
 from aiogram import F, Router
 from aiogram.fsm.context import FSMContext
 from aiogram.types import (
+    BufferedInputFile,
     CallbackQuery,
-    FSInputFile,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
 )
@@ -27,10 +29,11 @@ from app.db.repository import (
     get_exam,
     get_submissions_by_exam,
 )
+from app.services.cleanup_service import safe_remove_file
 from app.services.export_service import (
     format_exam_results,
     export_exam_excel,
-    export_exam_zip,
+    export_exam_zip_async,
 )
 
 router = Router(name="export")
@@ -106,28 +109,33 @@ async def cb_export_xlsx(callback: CallbackQuery) -> None:
         await callback.answer("❌ Imtihon topilmadi.")
         return
 
-    os.makedirs("exports", exist_ok=True)
-    output_path = f"exports/exam_{exam_id}_results.xlsx"
-    await asyncio.to_thread(
-        export_exam_excel,
-        exam,
-        submissions,
-        output_path,
-        progress_deltas=progress_deltas,
-    )
-
     safe_title = _safe_export_name(exam.title, fallback=f"exam_{exam_id}")
+    with tempfile.TemporaryDirectory(prefix="titul_xlsx_") as tmpdir:
+        output_path = os.path.join(tmpdir, f"exam_{exam_id}_results.xlsx")
+        try:
+            await asyncio.to_thread(
+                export_exam_excel,
+                exam,
+                submissions,
+                output_path,
+                progress_deltas=progress_deltas,
+            )
+            xlsx_bytes = Path(output_path).read_bytes()
+        finally:
+            safe_remove_file(output_path)
+
     if callback.message is not None:
         await callback.message.answer_document(
-            FSInputFile(output_path, filename=f"{safe_title}_natijalar.xlsx"),
+            BufferedInputFile(xlsx_bytes, filename=f"{safe_title}_natijalar.xlsx"),
             caption="📥 Excel natija jadvali tayyor.",
         )
     await callback.answer()
 
 
 @router.callback_query(F.data.startswith("export:zip:"))
-async def cb_export_zip(callback: CallbackQuery) -> None:
+async def cb_export_zip(callback: CallbackQuery, bot: Any = None) -> None:
     exam_id = int(callback.data.split(":")[2])
+    bot = bot or getattr(callback, "bot", None)
     async with async_session_factory() as session:
         exam = await get_exam(session, exam_id=exam_id)
         submissions = await get_submissions_by_exam(session, exam_id=exam_id)
@@ -136,11 +144,12 @@ async def cb_export_zip(callback: CallbackQuery) -> None:
         await callback.answer("❌ Imtihon topilmadi.")
         return
 
-    has_files = any(
-        s.annotated_image_path and os.path.exists(s.annotated_image_path)
+    has_sources = any(
+        (s.annotated_image_path and os.path.exists(s.annotated_image_path))
+        or bool((getattr(s, "telegram_file_id", None) or "").strip())
         for s in submissions
     )
-    if not has_files:
+    if not has_sources:
         if callback.message is not None:
             await callback.message.answer(
                 "📦 Arxivlash uchun skanerlangan rasm topilmadi."
@@ -148,14 +157,27 @@ async def cb_export_zip(callback: CallbackQuery) -> None:
         await callback.answer()
         return
 
-    os.makedirs("exports", exist_ok=True)
-    output_path = f"exports/exam_{exam_id}_images.zip"
-    await asyncio.to_thread(export_exam_zip, exam, submissions, output_path)
-
     safe_title = _safe_export_name(exam.title, fallback=f"exam_{exam_id}")
+    with tempfile.TemporaryDirectory(prefix="titul_zip_") as tmpdir:
+        output_path = os.path.join(tmpdir, f"exam_{exam_id}_images.zip")
+        try:
+            _, added = await export_exam_zip_async(
+                exam, submissions, output_path, bot=bot
+            )
+            if added == 0:
+                if callback.message is not None:
+                    await callback.message.answer(
+                        "📦 Arxivlash uchun skanerlangan rasm topilmadi."
+                    )
+                await callback.answer()
+                return
+            zip_bytes = Path(output_path).read_bytes()
+        finally:
+            safe_remove_file(output_path)
+
     if callback.message is not None:
         await callback.message.answer_document(
-            FSInputFile(output_path, filename=f"{safe_title}_rasmlar.zip"),
+            BufferedInputFile(zip_bytes, filename=f"{safe_title}_rasmlar.zip"),
             caption="📦 Barcha annotated rasmlar arxivda.",
         )
     await callback.answer()

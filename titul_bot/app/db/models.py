@@ -305,6 +305,9 @@ class Submission(Base):
     renamed_filename: Mapped[str] = mapped_column(
         String(255), nullable=False, default=""
     )
+    telegram_file_id: Mapped[str | None] = mapped_column(
+        String(255), nullable=True, default=None
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime, server_default=func.now(), nullable=False
     )

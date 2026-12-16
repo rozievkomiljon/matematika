@@ -26,6 +26,7 @@ import numpy as np
 from aiogram import F, Router
 from aiogram.fsm.context import FSMContext
 from aiogram.types import (
+    BufferedInputFile,
     CallbackQuery,
     InlineKeyboardMarkup,
     Message,
@@ -70,9 +71,11 @@ from app.db.repository import (
     delete_submission,
     override_submission_question,
     get_review_queue,
+    set_submission_telegram_file_id,
     update_submission_question,
     switch_submission_variant,
 )
+from app.services.cleanup_service import extract_telegram_file_id, safe_remove_file
 from app.services.sheet_generator import generate_exam_sheet, render_synthetic_sheet  # type: ignore
 from app.services.omr_engine import (
     warp_sheet,
@@ -472,20 +475,76 @@ async def _prepare_auto_excel(exam_id: int) -> tuple[str, str, int] | None:
         return None
 
 
+async def _send_submission_document_and_cleanup(
+    target_message: Message,
+    *,
+    submission_id: int,
+    annotated_path: str | None,
+    raw_path: str | None,
+    filename: str,
+    caption: str,
+    reply_markup: InlineKeyboardMarkup | None = None,
+    existing_file_id: str | None = None,
+) -> str | None:
+    """Send annotated sheet to Telegram, persist ``telegram_file_id``, and immediately delete local files."""
+    sent_msg: Any = None
+    try:
+        if annotated_path and os.path.exists(annotated_path):
+            file_bytes = await asyncio.to_thread(Path(annotated_path).read_bytes)
+            sent_msg = await target_message.answer_document(
+                BufferedInputFile(
+                    file_bytes,
+                    filename=filename or os.path.basename(annotated_path),
+                ),
+                caption=caption,
+                reply_markup=reply_markup,
+            )
+        elif existing_file_id:
+            sent_msg = await target_message.answer_document(
+                existing_file_id,
+                caption=caption,
+                reply_markup=reply_markup,
+            )
+        else:
+            await target_message.answer(caption, reply_markup=reply_markup)
+            return existing_file_id
+    finally:
+        safe_remove_file(annotated_path, raw_path)
+        if annotated_path:
+            parent = os.path.dirname(annotated_path)
+            if parent and os.path.basename(os.path.dirname(parent)) == "annotated":
+                try:
+                    os.rmdir(parent)
+                except OSError:
+                    pass
+
+    file_id = extract_telegram_file_id(sent_msg) or existing_file_id
+    if file_id:
+        async with async_session_factory() as session:
+            await set_submission_telegram_file_id(
+                session, submission_id=int(submission_id), telegram_file_id=file_id
+            )
+            await session.commit()
+    return file_id
+
+
 async def _send_prepared_excel(
     message: Message, prepared: tuple[str, str, int]
 ) -> str | None:
-    """Send a pre-built ``.xlsx`` report immediately below the Batch Summary Card."""
+    """Send a pre-built ``.xlsx`` report immediately below the Batch Summary Card and delete local file."""
     out_path, filename, count = prepared
     try:
+        xlsx_bytes = await asyncio.to_thread(Path(out_path).read_bytes)
         await message.answer_document(
-            FSInputFile(out_path, filename=filename),
+            BufferedInputFile(xlsx_bytes, filename=filename),
             caption=f"📊 Excel hisobot tayyor ({count} ta ish).",
         )
         return out_path
     except Exception as exc:  # noqa: BLE001
         logger.warning("Auto-Excel send failed (%s): %s", out_path, exc)
         return None
+    finally:
+        safe_remove_file(out_path)
 
 
 async def _send_auto_excel(message: Message, exam_id: int) -> str | None:
@@ -839,7 +898,7 @@ async def _grade_image_bgr(
     raw_image_path = await asyncio.to_thread(
         _save_warped_raw_sync, warped, detected_exam_id
     )
-    output_dir = "uploads/annotated"
+    output_dir = os.path.join("uploads", "annotated", uuid.uuid4().hex[:10])
     os.makedirs(output_dir, exist_ok=True)
     is_external_sheet = not aruco_ok
     saved_path, renamed_filename = await asyncio.to_thread(
@@ -940,8 +999,12 @@ async def _grade_image_bgr(
                 f"{caption}\n⚠️ <b>Diqqat:</b> {html.escape(student_name)} "
                 "ushbu imtihonda allaqachon tekshirilgan!"
             )
-        await send_document_to.answer_document(
-            FSInputFile(saved_path, filename=renamed_filename),
+        await _send_submission_document_and_cleanup(
+            send_document_to,
+            submission_id=int(submission_id),
+            annotated_path=saved_path,
+            raw_path=raw_image_path,
+            filename=renamed_filename,
             caption=caption,
             reply_markup=submission_actions_keyboard(
                 submission_id,
@@ -951,6 +1014,9 @@ async def _grade_image_bgr(
                 duplicate_of_id=duplicate_of_id,
             ),
         )
+    else:
+        # Batch PDF mode: drop duplicate raw copy immediately so uploads/raw stays empty
+        safe_remove_file(raw_image_path)
 
     return {
         "submission_id": submission_id,
@@ -1443,8 +1509,12 @@ async def _apply_submission_rename(
             await session.commit()
 
     rasch_explanation = await _get_submission_rasch_explanation(exam, submission_id)
-    await message.answer_document(
-        FSInputFile(saved_path, filename=renamed_filename),
+    await _send_submission_document_and_cleanup(
+        message,
+        submission_id=submission_id,
+        annotated_path=saved_path,
+        raw_path=submission.raw_image_path,
+        filename=renamed_filename,
         caption=build_result_caption(
             new_name,
             float(submission.score),
@@ -1462,6 +1532,7 @@ async def _apply_submission_rename(
             variant=sub_variant,
             available_variants=exam.available_variants,
         ),
+        existing_file_id=getattr(submission, "telegram_file_id", None),
     )
 
 
@@ -1622,17 +1693,19 @@ async def cb_sub_fix_question(callback: CallbackQuery, state: FSMContext) -> Non
     total = float(submission.total)
     pct = float(submission.percentage)
     if callback.message is not None:
-        await callback.message.answer_document(
-            FSInputFile(
-                submission.annotated_image_path,
-                filename=submission.renamed_filename,
-            ),
+        await _send_submission_document_and_cleanup(
+            callback.message,
+            submission_id=submission_id,
+            annotated_path=submission.annotated_image_path,
+            raw_path=submission.raw_image_path,
+            filename=submission.renamed_filename,
             caption=(
                 f"✅ {html.escape(str(question))}-savol to'g'ri deb belgilandi (+1)\n"
                 f"👤 Ism: {html.escape(submission.student_name)}\n"
                 f"🎯 Ball: {score:g}/{total:g} ({pct}%)"
             ),
             reply_markup=submission_actions_keyboard(submission_id),
+            existing_file_id=getattr(submission, "telegram_file_id", None),
         )
     await callback.answer("✅ Yangilandi")
 
@@ -1784,15 +1857,16 @@ async def _refresh_submission_card(
         variant=sub_variant,
         available_variants=available_variants,
     )
-    path = submission.annotated_image_path
-    if path and os.path.exists(path):
-        await message.answer_document(
-            FSInputFile(path, filename=submission.renamed_filename),
-            caption=caption,
-            reply_markup=markup,
-        )
-    else:
-        await message.answer(caption, reply_markup=markup)
+    await _send_submission_document_and_cleanup(
+        message,
+        submission_id=int(submission.id),
+        annotated_path=submission.annotated_image_path,
+        raw_path=submission.raw_image_path,
+        filename=submission.renamed_filename,
+        caption=caption,
+        reply_markup=markup,
+        existing_file_id=getattr(submission, "telegram_file_id", None),
+    )
 
 
 @router.callback_query(F.data.startswith("sub:variant:"))
@@ -2185,15 +2259,16 @@ async def _send_review_card(
         variant=sub_variant,
         available_variants=available_variants,
     )
-    path = submission.annotated_image_path
-    if path and os.path.exists(path):
-        await message.answer_document(
-            FSInputFile(path, filename=submission.renamed_filename),
-            caption=caption,
-            reply_markup=markup,
-        )
-    else:
-        await message.answer(caption, reply_markup=markup)
+    await _send_submission_document_and_cleanup(
+        message,
+        submission_id=int(submission.id),
+        annotated_path=submission.annotated_image_path,
+        raw_path=submission.raw_image_path,
+        filename=submission.renamed_filename,
+        caption=caption,
+        reply_markup=markup,
+        existing_file_id=getattr(submission, "telegram_file_id", None),
+    )
 
 
 @router.callback_query(F.data.startswith("review:start:"))
@@ -2345,13 +2420,18 @@ async def process_new_score(message: Message, state: FSMContext) -> None:
             db_sub.annotated_image_path = saved_path
             await session.commit()
 
-    await message.answer_document(
-        FSInputFile(saved_path, filename=renamed_filename),
+    await _send_submission_document_and_cleanup(
+        message,
+        submission_id=int(submission_id),
+        annotated_path=saved_path,
+        raw_path=submission.raw_image_path,
+        filename=renamed_filename,
         caption=(
             f"✅ Ball yangilandi: {new_score:g}/"
             f"{int(total) if total.is_integer() else total} ({pct}%)"
         ),
         reply_markup=submission_actions_keyboard(int(submission_id)),
+        existing_file_id=getattr(submission, "telegram_file_id", None),
     )
     await _finish_submission_edit(state, fallback_exam_id=submission.exam_id)
 

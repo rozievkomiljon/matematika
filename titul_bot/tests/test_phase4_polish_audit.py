@@ -19,6 +19,7 @@ Covers:
 from __future__ import annotations
 
 import asyncio
+import io
 import os
 import sys
 import zipfile
@@ -403,13 +404,13 @@ def test_full_production_happy_path_v1_v2_pdf_fix_publish_export():
             xlsx_calls = await h.tap(f"export:xlsx:{exam_id}")
             xlsx_doc = next(c for c in xlsx_calls if isinstance(c, SendDocument))
             assert xlsx_doc.document.filename.endswith(".xlsx")
-            wb = openpyxl.load_workbook(xlsx_doc.document.path)
+            wb = openpyxl.load_workbook(io.BytesIO(xlsx_doc.document.data))
             assert wb.sheetnames == ["Natijalar", "Savollar tahlili"]
 
             zip_calls = await h.tap(f"export:zip:{exam_id}")
             zip_doc = next(c for c in zip_calls if isinstance(c, SendDocument))
             assert zip_doc.document.filename.endswith(".zip")
-            with zipfile.ZipFile(zip_doc.document.path) as zf:
+            with zipfile.ZipFile(io.BytesIO(zip_doc.document.data)) as zf:
                 assert len(zf.namelist()) == 2
         finally:
             settings.OCR_MODE = prev_ocr

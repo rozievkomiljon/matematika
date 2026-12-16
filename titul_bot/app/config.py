@@ -49,8 +49,8 @@ class Settings(BaseSettings):
     DB_MAX_OVERFLOW: int = 10
     DB_POOL_RECYCLE_SECONDS: int = 1800
 
-    # Automatic cleanup of annotated JPGs / exports older than N days
-    CLEANUP_MAX_AGE_DAYS: int = 30
+    # Safety-net cleanup of any orphan temp files older than N days (default 1 day)
+    CLEANUP_MAX_AGE_DAYS: int = 1
 
     # WebApp / Dev
     DEV_MODE: bool = True                       # bypass Telegram initData validation in dev

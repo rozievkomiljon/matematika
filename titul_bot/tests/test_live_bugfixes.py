@@ -257,7 +257,12 @@ def test_external_bmb_with_plain_black_squares_never_draws_aruco_circles(tmp_pat
 
             # Inspect annotated JPG: top banner + non-overlapping footer below original sheet,
             # and ZERO bright green/red/amber ArUco template circles drawn inside the white body!
-            ann = read_image(doc.document.path)
+            ann_bytes = (
+                doc.document.data
+                if hasattr(doc.document, "data")
+                else h.session.cloud_files[doc.document]
+            )
+            ann = cv2.imdecode(np.frombuffer(ann_bytes, np.uint8), cv2.IMREAD_COLOR)
             assert ann is not None
             assert ann.shape[0] > bmb.shape[0]  # non-overlapping footer appended below sheet
             body = ann[250 : bmb.shape[0] - 100, 100 : bmb.shape[1] - 100]
@@ -276,7 +281,12 @@ def test_external_bmb_with_plain_black_squares_never_draws_aruco_circles(tmp_pat
             )
             calls2 = await h.tap(f"sub:variant:{sub_id}")
             doc2 = next(c for c in calls2 if isinstance(c, SendDocument))
-            ann2 = read_image(doc2.document.path)
+            ann2_bytes = (
+                doc2.document.data
+                if hasattr(doc2.document, "data")
+                else h.session.cloud_files[doc2.document]
+            )
+            ann2 = cv2.imdecode(np.frombuffer(ann2_bytes, np.uint8), cv2.IMREAD_COLOR)
             assert ann2 is not None
             body2 = ann2[250 : bmb.shape[0] - 100, 100 : bmb.shape[1] - 100]
             spread2 = body2.max(axis=2).astype(int) - body2.min(axis=2).astype(int)
