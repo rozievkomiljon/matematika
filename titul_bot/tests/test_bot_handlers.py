@@ -33,10 +33,12 @@ from aiogram.methods import (
     GetFile,
     SendDocument,
     SendMessage,
+    SendPhoto,
 )
 from aiogram.types import (
     CallbackQuery,
     Chat,
+    Document,
     File as TgFile,
     Message,
     PhotoSize,
@@ -78,6 +80,8 @@ class RecordingTelegramSession(BaseSession):
         super().__init__()
         self.calls: list[object] = []
         self._msg_seq = 100
+        self.cloud_files: dict[str, bytes] = {}
+        self._path_to_fid: dict[str, str] = {}
 
     async def close(self) -> None:
         return None
@@ -97,7 +101,7 @@ class RecordingTelegramSession(BaseSession):
             # Guard explicitly as well (Pydantic already rejects ReplyKeyboardMarkup)
             assert not isinstance(method.reply_markup, ReplyKeyboardMarkup)
 
-        if isinstance(method, SendDocument):
+        if isinstance(method, (SendDocument, SendPhoto)):
             if method.parse_mode == ParseMode.HTML or (
                 method.parse_mode is None
                 and bot.default
@@ -112,15 +116,54 @@ class RecordingTelegramSession(BaseSession):
             return True
 
         if isinstance(method, GetFile):
+            fpath = f"cloud/{method.file_id}"
+            self._path_to_fid[fpath] = method.file_id
             return TgFile(
                 file_id=method.file_id,
                 file_unique_id=f"uniq_{method.file_id}",
-                file_path="photos/mock_file.jpg",
+                file_path=fpath,
             )
 
-        if isinstance(method, (SendMessage, EditMessageText, SendDocument)):
+        if isinstance(method, (SendMessage, EditMessageText, SendDocument, SendPhoto)):
             self._msg_seq += 1
             chat_id = int(method.chat_id)
+            doc_obj = None
+            photo_list = None
+            if isinstance(method, SendDocument):
+                if isinstance(method.document, str):
+                    fid = method.document
+                    fname = None
+                else:
+                    fid = f"tg_doc_{self._msg_seq}"
+                    fname = getattr(method.document, "filename", None)
+                    if hasattr(method.document, "data"):
+                        self.cloud_files[fid] = bytes(method.document.data)
+                    elif hasattr(method.document, "path") and os.path.exists(method.document.path):
+                        with open(method.document.path, "rb") as fh:
+                            self.cloud_files[fid] = fh.read()
+                doc_obj = Document(
+                    file_id=fid,
+                    file_unique_id=f"uniq_{fid}",
+                    file_name=fname,
+                )
+            elif isinstance(method, SendPhoto):
+                if isinstance(method.photo, str):
+                    fid = method.photo
+                else:
+                    fid = f"tg_photo_{self._msg_seq}"
+                    if hasattr(method.photo, "data"):
+                        self.cloud_files[fid] = bytes(method.photo.data)
+                    elif hasattr(method.photo, "path") and os.path.exists(method.photo.path):
+                        with open(method.photo.path, "rb") as fh:
+                            self.cloud_files[fid] = fh.read()
+                photo_list = [
+                    PhotoSize(
+                        file_id=fid,
+                        file_unique_id=f"uniq_{fid}",
+                        width=100,
+                        height=100,
+                    )
+                ]
             return Message(
                 message_id=self._msg_seq,
                 date=datetime.now(timezone.utc),
@@ -128,6 +171,8 @@ class RecordingTelegramSession(BaseSession):
                 from_user=User(id=999000, is_bot=True, first_name="TitulBot"),
                 text=getattr(method, "text", None),
                 caption=getattr(method, "caption", None),
+                document=doc_obj,
+                photo=photo_list,
                 reply_markup=(
                     method.reply_markup
                     if not isinstance(method.reply_markup, ReplyKeyboardMarkup)
@@ -138,6 +183,10 @@ class RecordingTelegramSession(BaseSession):
         return True
 
     async def stream_content(self, url: str, headers=None, timeout: int = 30, chunk_size: int = 65536, raise_for_status: bool = True):
+        for fpath, fid in self._path_to_fid.items():
+            if url.endswith(fpath) and fid in self.cloud_files:
+                yield self.cloud_files[fid]
+                return
         if False:
             yield b""
 
@@ -186,8 +235,20 @@ class BotHarness:
         self.bot.download_file = AsyncMock(side_effect=self._fake_download)
         self._download_payload: bytes = b""
 
-    async def _fake_download(self, file_path: str, **kwargs):
-        return io.BytesIO(self._download_payload)
+    async def _fake_download(self, file_path: str, destination=None, **kwargs):
+        fid = self.session._path_to_fid.get(file_path)
+        if fid and fid in self.session.cloud_files:
+            data = self.session.cloud_files[fid]
+        else:
+            data = self._download_payload
+        if destination is not None:
+            if hasattr(destination, "write"):
+                destination.write(data)
+                return destination
+            with open(destination, "wb") as fh:
+                fh.write(data)
+            return None
+        return io.BytesIO(data)
 
     def set_download_bytes(self, payload: bytes) -> None:
         self._download_payload = payload
@@ -823,7 +884,7 @@ def test_phase2_compact_caption_compression_and_batch_summary():
     # HTML must be escaped (strict Telegram parse in other tests).
     assert "Karimov &lt;Alisher&gt;" in caption
     assert "⚠️ Bo'sh: 1–15 (15 ta)" in caption
-    assert "❌ Xato: 22 (1 ta)" in caption
+    assert "❌ Xato savollar: 22 (1 ta)" in caption
     # No per-question spam.
     assert "1-savol" not in caption
     assert len(caption) <= 1024

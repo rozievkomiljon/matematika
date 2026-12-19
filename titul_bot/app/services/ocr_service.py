@@ -10,17 +10,19 @@ Defines an ``OCRProvider`` protocol and two implementations:
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 import logging
 import re
-from typing import Any, Protocol, runtime_checkable
+from typing import Any, Callable, Coroutine, Protocol, runtime_checkable
 
 import cv2
 import httpx
 import numpy as np
 
 from app.config import settings
+from app.db.models import parse_variant_label
 
 logger = logging.getLogger(__name__)
 
@@ -38,6 +40,113 @@ def _strip_code_fences(text: str) -> str:
     return cleaned.strip()
 
 
+def _decode_json_str(raw: str) -> str:
+    """Decode a JSON string body (without surrounding quotes)."""
+    try:
+        return json.loads(f'"{raw}"')
+    except json.JSONDecodeError:
+        return raw
+
+
+def _salvage_truncated_json(src: str) -> dict | None:
+    """Extract complete ``"Q": "VAL"`` pairs and nested objects from truncated JSON."""
+    if not src or not src.lstrip().startswith("{"):
+        return None
+    src = src.lstrip()
+
+    result: dict[str, Any] = {}
+    depth = 0
+    in_str = False
+    escape = False
+
+    depth1_chunks: list[str] = []
+    d1_start = 1
+
+    section_key: str | None = None
+    d2_chunks: list[str] = []
+    d2_start = -1
+
+    q_key: str | None = None
+    d3_start = -1
+
+    def _last_key_before(segment: str) -> str | None:
+        matches = re.findall(r'"([^"\\]+)"\s*:\s*$', segment)
+        return matches[-1] if matches else None
+
+    for i, ch in enumerate(src):
+        if in_str:
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_str = False
+            continue
+
+        if ch == '"':
+            in_str = True
+            continue
+
+        if ch == "{":
+            if depth == 0:
+                depth = 1
+                d1_start = i + 1
+            elif depth == 1:
+                depth1_chunks.append(src[d1_start:i])
+                section_key = _last_key_before("".join(depth1_chunks))
+                depth = 2
+                d2_start = i + 1
+                d2_chunks = []
+            elif depth == 2:
+                d2_chunks.append(src[d2_start:i])
+                q_key = _last_key_before("".join(d2_chunks))
+                depth = 3
+                d3_start = i
+            else:
+                depth += 1
+        elif ch == "}":
+            if depth == 3:
+                depth = 2
+                if section_key and q_key:
+                    block = src[d3_start : i + 1]
+                    try:
+                        obj = json.loads(block)
+                        if isinstance(obj, dict):
+                            result.setdefault(section_key, {})[q_key] = obj
+                    except json.JSONDecodeError:
+                        pass
+                d2_start = i + 1
+                q_key = None
+            elif depth == 2:
+                d2_chunks.append(src[d2_start:i])
+                if section_key:
+                    d2_text = "".join(d2_chunks)
+                    for k, v in re.findall(r'"([^"\\]+)"\s*:\s*"((?:[^"\\]|\\.)*)"', d2_text):
+                        result.setdefault(section_key, {})[k] = _decode_json_str(v)
+                depth = 1
+                d1_start = i + 1
+                section_key = None
+                d2_chunks = []
+            elif depth > 0:
+                depth -= 1
+
+    if depth >= 2 and section_key:
+        if depth == 2:
+            d2_chunks.append(src[d2_start:])
+        d2_text = "".join(d2_chunks)
+        for k, v in re.findall(r'"([^"\\]+)"\s*:\s*"((?:[^"\\]|\\.)*)"', d2_text):
+            result.setdefault(section_key, {})[k] = _decode_json_str(v)
+    if depth >= 1:
+        if depth == 1:
+            depth1_chunks.append(src[d1_start:])
+        d1_text = "".join(depth1_chunks)
+        for k, v in re.findall(r'"([^"\\]+)"\s*:\s*"((?:[^"\\]|\\.)*)"', d1_text):
+            if k not in result:
+                result[k] = _decode_json_str(v)
+
+    return result if result else None
+
+
 def _parse_json_safe(text: str, fallback: dict) -> dict:
     """Safely parse JSON with fallback, handling markdown fences and LaTeX backslashes.
 
@@ -45,6 +154,7 @@ def _parse_json_safe(text: str, fallback: dict) -> dict:
     - Strips markdown code fences (```json ... ```)
     - Fixes unescaped LaTeX backslashes (\\sqrt -> \\sqrt, \\frac -> \\frac)
     - Extracts outermost JSON object if extra text is present
+    - Salvages complete ``"Q": "VAL"`` pairs / nested objects if JSON was truncated
     - Returns ``fallback`` when the payload is not a JSON object
     """
     text = _strip_code_fences(text)
@@ -54,22 +164,32 @@ def _parse_json_safe(text: str, fallback: dict) -> dict:
     # already-escaped sequences (``\\sqrt``) are left intact.
     text = re.sub(r"(?<!\\)\\(?=[a-zA-Z])", r"\\\\", text)
 
-    # Try to extract the outermost JSON object
-    first_brace = text.find('{')
-    last_brace = text.rfind('}')
-    if first_brace != -1 and last_brace != -1 and last_brace > first_brace:
-        text = text[first_brace:last_brace+1]
+    first_brace = text.find("{")
+    last_brace = text.rfind("}")
+    raw_from_brace = text[first_brace:] if first_brace != -1 else ""
+    candidate = (
+        text[first_brace : last_brace + 1]
+        if first_brace != -1 and last_brace != -1 and last_brace > first_brace
+        else text
+    )
 
     try:
-        parsed = json.loads(text)
+        parsed = json.loads(candidate)
     except json.JSONDecodeError:
-        # Try to fix common JSON issues and retry
+        # Try to fix trailing commas and retry
         try:
-            fixed = re.sub(r',\s*}', '}', text)
-            fixed = re.sub(r',\s*]', ']', fixed)
+            fixed = re.sub(r",\s*}", "}", candidate)
+            fixed = re.sub(r",\s*]", "]", fixed)
             parsed = json.loads(fixed)
         except json.JSONDecodeError:
-            logger.warning("Failed to parse OCR JSON, using fallback: %s", text[:200])
+            salvaged = _salvage_truncated_json(raw_from_brace)
+            if salvaged is not None:
+                logger.warning(
+                    "Salvaged %d top-level key(s) from truncated OCR JSON",
+                    len(salvaged),
+                )
+                return salvaged
+            logger.warning("Failed to parse OCR JSON, using fallback: %s", candidate[:200])
             return fallback
 
     if not isinstance(parsed, dict):
@@ -86,10 +206,102 @@ def _safe_float(value: Any, default: float = 0.0) -> float:
         return default
 
 
+_UNKNOWN_NAME_PLACEHOLDERS: frozenset[str] = frozenset(
+    {
+        "",
+        "null",
+        "none",
+        "n/a",
+        "na",
+        "-",
+        "—",
+        "–",
+        "?",
+        "unknown",
+        "nomalum",
+        "noma'lum",
+        "noma’lum",
+        "nomaʻlum",
+    }
+)
+
+
+def normalize_ocr_student_name(raw_name: Any, fallback: str = "Noma'lum") -> str:
+    """Clean OCR-extracted student names, mapping blank/placeholder tokens to ``fallback``."""
+    text = re.sub(r"\s+", " ", str(raw_name or "")).strip()
+    if not text or text.lower() in _UNKNOWN_NAME_PLACEHOLDERS:
+        return fallback
+    compact = re.sub(r"['’‘ʻʼ`´ˈ\s]+", "", text.lower())
+    if compact in ("nomalum", "unknown", "null", "none", "na"):
+        return fallback
+    return text
+
+
 
 # ---------------------------------------------------------------------------
 # Helpers for full-sheet OCR & grader input conversion
 # ---------------------------------------------------------------------------
+
+
+def _normalize_closed_answers(
+    payload: dict | None, expected_questions: dict[str, str] | list[str]
+) -> dict[str, dict]:
+    """Normalize closed MCQ answers from either flat ``{"1": "A"}`` or nested
+    ``{"closed_answers": {"1": {"selected": "A", "confidence": 0.99}}}`` JSON."""
+    data = payload if isinstance(payload, dict) else {}
+    nested = data.get("closed_answers")
+    raw_closed = nested if isinstance(nested, dict) else data
+
+    closed_answers: dict[str, dict] = {}
+    for q in expected_questions:
+        entry = raw_closed.get(q)
+        if isinstance(entry, dict):
+            sel = entry.get("selected")
+            conf = (
+                _safe_float(entry.get("confidence", 0.0) or 0.0)
+                if "confidence" in entry
+                else 0.85
+            )
+        else:
+            sel = entry
+            conf = 0.85
+        sel_str = str(sel).strip().upper() if sel is not None else ""
+        if sel_str in ("", "NULL", "NONE"):
+            sel_str = ""
+        closed_answers[q] = {
+            "selected": sel_str if sel_str else None,
+            "confidence": conf if sel_str else 0.0,
+        }
+    return closed_answers
+
+
+def _normalize_open_answers(
+    payload: dict | None, open_labels: list[str]
+) -> dict[str, dict]:
+    """Normalize open-ended answers from nested or flat Vision OCR payloads."""
+    data = payload if isinstance(payload, dict) else {}
+    nested = data.get("open_answers")
+    raw_open = nested if isinstance(nested, dict) else data
+
+    open_answers: dict[str, dict] = {}
+    for label in open_labels:
+        entry = raw_open.get(label)
+        if isinstance(entry, dict):
+            val = entry.get("value", "")
+            conf = (
+                _safe_float(entry.get("confidence", 0.0) or 0.0)
+                if "confidence" in entry
+                else 0.85
+            )
+        else:
+            val = entry
+            conf = 0.85
+        val_str = "" if val is None else str(val).strip()
+        open_answers[label] = {
+            "value": val_str,
+            "confidence": conf if val_str else 0.0,
+        }
+    return open_answers
 
 
 def _describe_expected_questions(
@@ -224,6 +436,7 @@ def full_sheet_to_grader_inputs(full_result: dict) -> tuple[dict, dict]:
     open_result = {
         "student_name": str((full_result or {}).get("student_name", "") or ""),
         "name_confidence": float((full_result or {}).get("name_confidence", 0.0) or 0.0),
+        "variant": parse_variant_label((full_result or {}).get("variant")),
         "open_answers": open_answers,
     }
     return closed_result, open_result
@@ -263,8 +476,68 @@ class OCRProvider(Protocol):
 # ---------------------------------------------------------------------------
 
 
+class _EmptyOCRResponseError(Exception):
+    """Internal retryable signal when Vision API returns empty/blank JSON."""
+
+
+def _is_empty_vision_content(raw_content: Any) -> bool:
+    """Return True when Vision response text is genuinely empty or empty JSON ``{}``."""
+    if raw_content is None:
+        return True
+    cleaned = _strip_code_fences(str(raw_content)).strip()
+    return cleaned in ("", "{}")
+
+
+def _format_closed_range_summary(closed_keys: list[str]) -> tuple[str, str]:
+    """Return ``(range_label, last_q)`` for dynamic closed-MCQ OCR prompts."""
+    if not closed_keys:
+        return "", "1"
+    numeric = sorted({int(q) for q in closed_keys if str(q).isdigit()})
+    if numeric and len(numeric) == len(closed_keys):
+        if numeric == list(range(numeric[0], numeric[-1] + 1)):
+            return f"{numeric[0]}..{numeric[-1]}", str(numeric[-1])
+        return ", ".join(str(n) for n in numeric), str(numeric[-1])
+    return ", ".join(closed_keys), str(closed_keys[-1])
+
+
+def _resolve_expected_for_ocr(
+    sections: list[dict] | None,
+    answer_key: dict | None,
+    *,
+    closed_questions: list[str] | None = None,
+    open_questions: list[str] | None = None,
+) -> tuple[list[str], dict[str, str], list[str]]:
+    """Resolve exact expected closed/open questions, honoring explicit overrides."""
+    default_specs, default_closed_map, default_open_labels = _describe_expected_questions(
+        sections, answer_key
+    )
+    if closed_questions is not None:
+        closed_map: dict[str, str] = {}
+        for raw_q in closed_questions:
+            qs = str(raw_q).strip()
+            if qs:
+                closed_map[qs] = default_closed_map.get(qs, "A-D")
+        range_lbl, _ = _format_closed_range_summary(list(closed_map.keys()))
+        opt_kinds = set(closed_map.values())
+        opt_suffix = "options A-F" if "A-F" in opt_kinds else "options A-D"
+        closed_specs = [f"{range_lbl} ({opt_suffix})"] if range_lbl else []
+    else:
+        closed_specs = default_specs
+        closed_map = default_closed_map
+
+    if open_questions is not None:
+        open_labels = [str(q).strip() for q in open_questions if str(q).strip()]
+    else:
+        open_labels = default_open_labels
+
+    return closed_specs, closed_map, open_labels
+
+
 class OpenAICompatibleVisionOCR:
     """Calls an OpenAI-compatible ``/chat/completions`` endpoint with image input."""
+
+    _RETRY_DELAYS: tuple[float, ...] = (2.0, 5.0, 10.0)
+    _RETRYABLE_HTTP_CODES: frozenset[int] = frozenset({429, 503})
 
     def __init__(
         self,
@@ -303,7 +576,10 @@ class OpenAICompatibleVisionOCR:
             "If unreadable, use \"\" and confidence 0.0."
         )
         name_result = await self._vision_json(
-            name_b64, name_prompt, {"student_name": "", "name_confidence": 0.0}
+            name_b64,
+            name_prompt,
+            {"student_name": "", "name_confidence": 0.0},
+            max_tokens=256,
         )
 
         # --- Open answers grid ---------------------------------------------
@@ -320,7 +596,7 @@ class OpenAICompatibleVisionOCR:
                 "If unreadable, use {\"value\": \"\", \"confidence\": 0.0}."
             )
             grid_result = await self._vision_json(
-                grid_b64, grid_prompt, {"open_answers": {}}
+                grid_b64, grid_prompt, {"open_answers": {}}, max_tokens=4096
             )
             raw_open = grid_result.get("open_answers", {}) or {}
             for label in open_labels:
@@ -350,15 +626,222 @@ class OpenAICompatibleVisionOCR:
             "open_answers": open_answers,
         }
 
+    async def extract_header_variant_with_confidence(
+        self, header_crop_bytes: bytes | None
+    ) -> tuple[str | None, float]:
+        """Lock 2: read tight cropped Variant header field with confidence."""
+        if not header_crop_bytes:
+            return None, 0.0
+        crop_b64 = base64.b64encode(header_crop_bytes).decode("ascii")
+        prompt = (
+            "Read the exam variant number in this header crop (e.g. 'Variant: 1', 'Variant: 2', "
+            "'1-variant', '2-variant'). "
+            'Return ONLY strict JSON: {"variant": "1"|"2"|"3"|"4"|null, "confidence": 0.0-1.0}.'
+        )
+        res = await self._vision_json(
+            crop_b64,
+            prompt,
+            {"variant": None, "confidence": 0.0},
+            mime_type="image/jpeg",
+            max_tokens=256,
+        )
+        parsed = parse_variant_label(res.get("variant"))
+        if parsed is None:
+            return None, 0.0
+        conf = _safe_float(res.get("confidence", 0.85), default=0.85)
+        if conf <= 0.0:
+            conf = 0.85
+        return parsed, min(1.0, max(0.0, conf))
+
+    async def extract_header_variant(
+        self, header_crop_bytes: bytes | None
+    ) -> str | None:
+        """Read only the cropped header Variant badge (low-token crop-only OCR)."""
+        variant, _ = await self.extract_header_variant_with_confidence(header_crop_bytes)
+        return variant
+
+    async def extract_external_bmb_split(
+        self,
+        image_bgr: np.ndarray,
+        sections: list[dict],
+        answer_key: dict,
+        *,
+        closed_questions: list[str] | None = None,
+        open_questions: list[str] | None = None,
+    ) -> dict:
+        """Read an external BMB sheet via focused high-resolution region passes:
+
+        1. Header crop (top 22%): Student Name + Variant (``1``/``2``).
+        2. Closed MCQ crops (middle 20%–62%, Left + Right halves with overlap):
+           high-res bubble reading matching the exam's exact closed range.
+        3. Open-ended crop (bottom 55%–95%): executed ONLY when the exam
+           actually has open-ended questions; completely skipped for closed-only
+           exams (e.g. 30-question DTM or 35-question closed tests).
+        """
+        from app.services.omr_engine import crop_external_bmb_regions
+
+        closed_specs, closed_map, open_labels = _resolve_expected_for_ocr(
+            sections,
+            answer_key,
+            closed_questions=closed_questions,
+            open_questions=open_questions,
+        )
+        regions = crop_external_bmb_regions(image_bgr)
+
+        # --- Pass 1: Header crop (Name + Variant) ---------------------------
+        header_bytes = regions.get("header") or b""
+        header_res: dict[str, Any] = {
+            "student_name": "",
+            "name_confidence": 0.0,
+            "variant": None,
+            "variant_confidence": 0.0,
+        }
+        header_prompt = (
+            "Read the top header of this Uzbek math exam answer sheet (BMB / Milliy Sertifikat). "
+            "Extract the handwritten student full name (ISM VA FAMILIYA) and the exam variant "
+            "number (e.g. 'Variant: 1', 'Variant: 2', '1-variant', '2-variant').\n"
+            'Return ONLY strict JSON: {"student_name": "...", "name_confidence": 0.0-1.0, '
+            '"variant": "1"|"2"|"3"|"4"|null, "variant_confidence": 0.0-1.0}. '
+            'Use "" / null if not visible.'
+        )
+        if header_bytes:
+            header_b64 = base64.b64encode(header_bytes).decode("ascii")
+            header_res = await self._vision_json(
+                header_b64,
+                header_prompt,
+                header_res,
+                mime_type="image/jpeg",
+                max_tokens=256,
+            )
+
+        # Fallback retry if student_name is empty (e.g., unusual top desk margin)
+        if not str(header_res.get("student_name") or "").strip() and image_bgr is not None:
+            from app.services.omr_engine import crop_external_header_variant
+
+            wider_bytes = crop_external_header_variant(image_bgr, top_ratio=0.46)
+            if wider_bytes:
+                wider_b64 = base64.b64encode(wider_bytes).decode("ascii")
+                retry_res = await self._vision_json(
+                    wider_b64,
+                    header_prompt,
+                    dict(header_res),
+                    mime_type="image/jpeg",
+                    max_tokens=256,
+                )
+                if str(retry_res.get("student_name") or "").strip():
+                    header_res["student_name"] = retry_res["student_name"]
+                    header_res["name_confidence"] = retry_res.get("name_confidence", 0.8)
+                if not parse_variant_label(header_res.get("variant")) and parse_variant_label(
+                    retry_res.get("variant")
+                ):
+                    header_res["variant"] = retry_res["variant"]
+                    header_res["variant_confidence"] = retry_res.get("variant_confidence", 0.8)
+
+        # --- Pass 2: Closed MCQ Left + Right high-res halves ----------------
+        mcq_res: dict[str, Any] = {}
+        if closed_map and regions.get("mcq_left") and regions.get("mcq_right"):
+            left_b64 = base64.b64encode(regions["mcq_left"]).decode("ascii")
+            right_b64 = base64.b64encode(regions["mcq_right"]).decode("ascii")
+            closed_keys = list(closed_map.keys())
+            range_lbl, last_q = _format_closed_range_summary(closed_keys)
+            closed_desc = ", ".join(closed_specs) if closed_specs else range_lbl
+            last_opt = "F" if closed_map.get(last_q) == "A-F" else "D"
+            mcq_prompt = (
+                "You are reading the closed multiple-choice bubble section of a math exam answer sheet.\n"
+                "Image 1 is the LEFT half and Image 2 is the RIGHT half (with slight overlap in the middle).\n"
+                f"Expected closed questions ({len(closed_keys)} total): {closed_desc}.\n"
+                f"Read ONLY questions {range_lbl}; do NOT output extra questions outside this range.\n"
+                "Inspect each numbered row carefully and identify the single filled/shaded bubble letter "
+                "(A-D or A-F). If a row appears in both halves, trust the clearer view. "
+                'If a row has no bubble filled, use "".\n'
+                "Return ONLY compact flat JSON mapping each question number to its letter: "
+                f'{{"1":"A","2":"B",...,"{last_q}":"{last_opt}"}}.'
+            )
+            mcq_res = await self._vision_json_multi(
+                images_b64=[left_b64, right_b64],
+                prompt=mcq_prompt,
+                fallback={},
+                max_tokens=4096,
+            )
+
+        # --- Pass 3: Open-ended crop (SKIP completely when exam has no open Qs) ---
+        open_res: dict[str, Any] = {}
+        if open_labels and regions.get("open"):
+            open_b64 = base64.b64encode(regions["open"]).decode("ascii")
+            open_desc = json.dumps(open_labels, ensure_ascii=False)
+            open_prompt = (
+                "You are reading the handwritten open-ended math answers table "
+                "(OCHIQ TURDAGI TOPSHIRIQLAR) of an Uzbek math exam sheet. "
+                "Ignore any multiple-choice bubble rows above the open-ended table.\n"
+                f"Expected open question labels: {open_desc}.\n"
+                "Read each handwritten math answer faithfully, preserving exact mathematical notation:\n"
+                "- Intervals with semicolons and exact brackets: [1; 3), (0; 5], [-1; 4), (-oo; 2]\n"
+                "- Sets: {2; -3}, fractions: 1/2, roots: 2√2, minus signs, decimals.\n"
+                'If a box is empty, use {"value": "", "confidence": 0.0}.\n'
+                'Return ONLY strict JSON: {"open_answers": {"36a": {"value": "...", "confidence": 0.0-1.0}, ...}}.'
+            )
+            open_res = await self._vision_json(
+                open_b64,
+                open_prompt,
+                {"open_answers": {}},
+                mime_type="image/jpeg",
+                max_tokens=4096,
+            )
+
+        # --- Normalize & merge ----------------------------------------------
+        closed_answers = _normalize_closed_answers(mcq_res, closed_map)
+        open_answers = _normalize_open_answers(open_res, open_labels) if open_labels else {}
+
+        parsed_variant = parse_variant_label(header_res.get("variant"))
+        raw_v_conf = header_res.get("variant_confidence")
+        v_conf = (
+            _safe_float(raw_v_conf, default=0.85)
+            if raw_v_conf is not None
+            else (0.85 if parsed_variant is not None else 0.0)
+        )
+        return {
+            "student_name": str(header_res.get("student_name", "") or ""),
+            "name_confidence": _safe_float(
+                header_res.get("name_confidence", 0.0) or 0.0
+            ),
+            "variant": parsed_variant,
+            "variant_confidence": v_conf,
+            "closed_answers": closed_answers,
+            "open_answers": open_answers,
+        }
+
     async def extract_full_sheet(
         self,
         image_bytes: bytes,
         sections: list[dict],
         answer_key: dict,
+        *,
+        closed_questions: list[str] | None = None,
+        open_questions: list[str] | None = None,
     ) -> dict:
-        """Read an entire external/BMB answer sheet photo via Vision AI."""
-        closed_specs, closed_map, open_labels = _describe_expected_questions(
-            sections, answer_key
+        """Read an external/BMB answer sheet photo via Vision AI.
+
+        Automatically splits full-page images (>= 400x300 px) into focused
+        high-resolution crops (Header, Left+Right Closed MCQ, and Open-Ended
+        ONLY when the exam has open questions); tiny test canvases fall back
+        to a single call.
+        """
+        nparr = np.frombuffer(image_bytes, np.uint8) if image_bytes else np.array([], np.uint8)
+        img_bgr = cv2.imdecode(nparr, cv2.IMREAD_COLOR) if nparr.size > 0 else None
+        if img_bgr is not None and img_bgr.shape[0] >= 400 and img_bgr.shape[1] >= 300:
+            return await self.extract_external_bmb_split(
+                img_bgr,
+                sections,
+                answer_key,
+                closed_questions=closed_questions,
+                open_questions=open_questions,
+            )
+
+        closed_specs, closed_map, open_labels = _resolve_expected_for_ocr(
+            sections,
+            answer_key,
+            closed_questions=closed_questions,
+            open_questions=open_questions,
         )
         img_b64 = _prepare_high_detail_jpeg_b64(image_bytes)
 
@@ -366,19 +849,23 @@ class OpenAICompatibleVisionOCR:
         open_desc = json.dumps(open_labels, ensure_ascii=False) if open_labels else "[]"
         prompt = (
             "You are reading a photographed math exam answer sheet (e.g., BMB / Abiturient / "
-            "Milliy Sertifikat sheet). Extract the student's full name, all closed (multiple-choice) "
-            "bubble answers, and all written open answers.\n"
+            "Milliy Sertifikat sheet). Extract the student's full name, the exam variant number "
+            "(if printed or marked in the header, e.g. 'Variant: 1', 'Variant: 2', '1-variant', "
+            "'2-variant'), all closed (multiple-choice) bubble answers, and all written open answers.\n"
             f"Expected closed questions: {closed_desc}.\n"
             f"Expected open question labels: {open_desc}.\n"
             "Return ONLY strict JSON in this exact schema:\n"
             '{"student_name": "...", "name_confidence": 0.0-1.0, '
+            '"variant": "1"|"2"|"3"|"4"|null, '
             '"closed_answers": {"1": {"selected": "A"|"B"|...|null, "confidence": 0.0-1.0}}, '
             '"open_answers": {"21": {"value": "...", "confidence": 0.0-1.0}}}.\n'
+            "Use null if variant is not visible on the sheet. "
             "Use null/empty string and confidence 0.0 for blank questions."
         )
         fallback = {
             "student_name": "",
             "name_confidence": 0.0,
+            "variant": None,
             "closed_answers": {},
             "open_answers": {},
         }
@@ -390,33 +877,21 @@ class OpenAICompatibleVisionOCR:
             max_tokens=4096,
         )
 
-        raw_closed = raw.get("closed_answers", {}) or {}
-        closed_answers: dict[str, dict] = {}
-        for q in closed_map:
-            entry = raw_closed.get(q, {}) or {}
-            sel = entry.get("selected") if isinstance(entry, dict) else entry
-            conf = _safe_float(entry.get("confidence", 0.0) or 0.0) if isinstance(entry, dict) else 0.85
-            sel_str = str(sel).strip().upper() if sel is not None else ""
-            closed_answers[q] = {
-                "selected": sel_str if sel_str else None,
-                "confidence": conf if sel_str else 0.0,
-            }
+        closed_answers = _normalize_closed_answers(raw, closed_map)
+        open_answers = _normalize_open_answers(raw, open_labels)
 
-        raw_open = raw.get("open_answers", {}) or {}
-        open_answers: dict[str, dict] = {}
-        for label in open_labels:
-            entry = raw_open.get(label, {}) or {}
-            val = entry.get("value", "") if isinstance(entry, dict) else entry
-            conf = _safe_float(entry.get("confidence", 0.0) or 0.0) if isinstance(entry, dict) else 0.85
-            val_str = "" if val is None else str(val).strip()
-            open_answers[label] = {
-                "value": val_str,
-                "confidence": conf if val_str else 0.0,
-            }
-
+        parsed_variant = parse_variant_label(raw.get("variant"))
+        raw_v_conf = raw.get("variant_confidence")
+        v_conf = (
+            _safe_float(raw_v_conf, default=0.85)
+            if raw_v_conf is not None
+            else (0.85 if parsed_variant is not None else 0.0)
+        )
         return {
             "student_name": str(raw.get("student_name", "") or ""),
             "name_confidence": _safe_float(raw.get("name_confidence", 0.0) or 0.0),
+            "variant": parsed_variant,
+            "variant_confidence": v_conf,
             "closed_answers": closed_answers,
             "open_answers": open_answers,
         }
@@ -478,6 +953,7 @@ class OpenAICompatibleVisionOCR:
         for batch_start in range(0, n_labels, batch_size):
             batch_labels = open_labels[batch_start : batch_start + batch_size]
             crops_b64: list[str] = []
+            crops_bgr: list[np.ndarray | None] = []
 
             for idx in range(len(batch_labels)):
                 global_idx = batch_start + idx
@@ -490,6 +966,7 @@ class OpenAICompatibleVisionOCR:
                 y2 = min(gy + box_h - inset, grid_img.shape[0])
 
                 crop_b64 = ""
+                kept_bgr: np.ndarray | None = None
                 if y2 > y1 and x2 > x1:
                     crop = grid_img[y1:y2, x1:x2]
                     gray_crop = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
@@ -499,9 +976,13 @@ class OpenAICompatibleVisionOCR:
                         )
                         if ok:
                             crop_b64 = base64.b64encode(buf.tobytes()).decode("ascii")
+                            kept_bgr = crop.copy()
                 crops_b64.append(crop_b64)
+                crops_bgr.append(kept_bgr)
 
-            batches.append({"crops_b64": crops_b64, "labels": batch_labels})
+            batches.append(
+                {"crops_b64": crops_b64, "crops_bgr": crops_bgr, "labels": batch_labels}
+            )
 
         return batches
 
@@ -512,26 +993,29 @@ class OpenAICompatibleVisionOCR:
         max_batch_size: int = 4,
     ) -> dict:
         """Extract open answers using batched region-cropped Vision OCR with ink check.
-        
-        This method:
-        1. Decodes the open grid PNG
-        2. Splits into individual answer box crops
-        3. Filters out blank boxes using an ink-presence check
-        4. Batches remaining crops (at most ``max_batch_size`` per request)
-        5. Sends each batch to the Vision API with a compact prompt
-        6. Returns a consolidated ``open_answers`` dict
+
+        Includes a **second-pass 2x upscaled + sharpened zoom retry** for any
+        ink-positive cell where first-pass confidence is ``< 0.75`` (or blank).
         """
+        from app.services.omr_engine import upscale_and_sharpen_crop
+
         batches = self._prepare_crop_batches(
             open_grid_bytes, open_labels, max_batch_size=max_batch_size
         )
         all_answers: dict[str, dict] = {}
+        inked_crops_by_label: dict[str, np.ndarray] = {}
 
         for batch in batches:
             crops_b64 = batch["crops_b64"]
+            crops_bgr = batch.get("crops_bgr") or [None] * len(crops_b64)
             labels = batch["labels"]
 
+            for c_bgr, lbl in zip(crops_bgr, labels, strict=False):
+                if c_bgr is not None:
+                    inked_crops_by_label[lbl] = c_bgr
+
             # Skip crops with no ink; never ask Vision about empty boxes.
-            valid_crops = [(c, lbl) for c, lbl in zip(crops_b64, labels) if c]
+            valid_crops = [(c, lbl) for c, lbl in zip(crops_b64, labels, strict=False) if c]
             if not valid_crops:
                 for label in labels:
                     all_answers[label] = {
@@ -584,7 +1068,59 @@ class OpenAICompatibleVisionOCR:
                 for label in labels:
                     if label not in all_answers:
                         all_answers[label] = {"value": "", "confidence": 0.0, "status": "blank"}
-        
+
+        # --- Second-pass 2x zoom + sharpen retry for low-confidence inked cells ---
+        retry_items: list[tuple[str, str]] = []
+        for lbl, crop_bgr in inked_crops_by_label.items():
+            first = all_answers.get(lbl, {})
+            first_conf = _safe_float(first.get("confidence", 0.0) or 0.0)
+            if first_conf < 0.75:
+                zoom_bytes = upscale_and_sharpen_crop(crop_bgr, scale=2)
+                if zoom_bytes:
+                    retry_items.append(
+                        (lbl, base64.b64encode(zoom_bytes).decode("ascii"))
+                    )
+
+        batch_size = max(1, int(max_batch_size))
+        for start in range(0, len(retry_items), batch_size):
+            chunk = retry_items[start : start + batch_size]
+            chunk_labels = [lbl for lbl, _ in chunk]
+            retry_prompt = (
+                "These are 2x zoomed, sharpened math exam answer boxes that were hard to read on "
+                "the first pass. Carefully read every digit, fraction, sign, root, or expression. "
+                "Return ONLY strict JSON:\n"
+                '{"open_answers": {"36a": {"value": "...", "confidence": 0.0-1.0}, ...}}.\n'
+                f"Labels in order: {json.dumps(chunk_labels)}."
+            )
+            try:
+                retry_res = await self._vision_json_multi(
+                    images_b64=[b64 for _, b64 in chunk],
+                    prompt=retry_prompt,
+                    fallback={"open_answers": {}},
+                    max_tokens=2048,
+                )
+                raw_retry = retry_res.get("open_answers", {}) or {}
+                for lbl in chunk_labels:
+                    entry = raw_retry.get(lbl, {}) or {}
+                    val = entry.get("value", "")
+                    conf = _safe_float(entry.get("confidence", 0.0) or 0.0)
+                    val_str = "" if val is None else str(val).strip()
+                    if not val_str:
+                        continue
+                    prev = all_answers.get(lbl, {})
+                    prev_conf = _safe_float(prev.get("confidence", 0.0) or 0.0)
+                    prev_val = str(prev.get("value", "") or "").strip()
+                    if conf >= prev_conf or not prev_val:
+                        all_answers[lbl] = {
+                            "value": val_str,
+                            "confidence": conf,
+                            "status": "filled" if conf >= 0.75 else "low_confidence",
+                        }
+            except Exception as exc:
+                logger.warning(
+                    "Second-pass zoom OCR failed for labels %s: %s", chunk_labels, exc
+                )
+
         return {"open_answers": all_answers}
 
     async def _post_vision_multi(
@@ -634,7 +1170,91 @@ class OpenAICompatibleVisionOCR:
         resp.raise_for_status()
         data = resp.json()
         message_content = data["choices"][0]["message"]["content"]
+        if _is_empty_vision_content(message_content):
+            raise _EmptyOCRResponseError("Vision OCR returned empty JSON response")
         return _parse_json_safe(message_content, fallback)
+
+    @classmethod
+    def _is_retryable_ocr_error(cls, exc: Exception) -> bool:
+        if isinstance(exc, _EmptyOCRResponseError):
+            return True
+        if isinstance(exc, httpx.HTTPStatusError):
+            return exc.response.status_code in cls._RETRYABLE_HTTP_CODES
+        return False
+
+    async def _call_with_backoff_and_fallback(
+        self,
+        call_fn: Callable[[str, str, str], Coroutine[Any, Any, dict]],
+        fallback: dict,
+        *,
+        label: str = "Vision OCR",
+    ) -> dict:
+        """Execute a Vision API call with primary -> fallback failover and polite
+        exponential backoff (2s -> 5s -> 10s) on HTTP 429 / 503 / empty JSON."""
+        has_fallback = bool(
+            self.fallback_base_url or self.fallback_model or self.fallback_api_key
+        )
+        max_attempts = len(self._RETRY_DELAYS) + 1
+
+        for attempt in range(max_attempts):
+            try:
+                return await call_fn(self.api_base_url, self.api_key, self.model)
+            except Exception as primary_exc:  # noqa: BLE001
+                primary_msg = self._format_ocr_error(primary_exc)
+                logger.error(
+                    "Primary %s failed (%s, model=%s, attempt %d/%d): %s",
+                    label,
+                    self.api_base_url,
+                    self.model,
+                    attempt + 1,
+                    max_attempts,
+                    primary_msg,
+                )
+                last_exc: Exception = primary_exc
+                last_msg = primary_msg
+
+                if has_fallback:
+                    fb_url = self.fallback_base_url or self.api_base_url
+                    fb_key = self.fallback_api_key or self.api_key
+                    fb_model = self.fallback_model or self.model
+                    logger.warning(
+                        "Retrying %s with fallback endpoint (%s, model=%s)",
+                        label,
+                        fb_url,
+                        fb_model,
+                    )
+                    try:
+                        return await call_fn(fb_url, fb_key, fb_model)
+                    except Exception as fb_exc:  # noqa: BLE001
+                        fb_msg = self._format_ocr_error(fb_exc)
+                        logger.error(
+                            "Fallback %s failed (%s, model=%s): %s",
+                            label,
+                            fb_url,
+                            fb_model,
+                            fb_msg,
+                        )
+                        last_exc = fb_exc
+                        last_msg = fb_msg
+
+                if self._is_retryable_ocr_error(last_exc) and attempt < len(self._RETRY_DELAYS):
+                    delay = self._RETRY_DELAYS[attempt]
+                    logger.warning(
+                        "%s retryable failure (%s); backing off %.1fs before retry %d/%d",
+                        label,
+                        last_msg,
+                        delay,
+                        attempt + 2,
+                        max_attempts,
+                    )
+                    await asyncio.sleep(delay)
+                    continue
+
+                if isinstance(last_exc, _EmptyOCRResponseError):
+                    return dict(fallback)
+                raise RuntimeError(last_msg) from last_exc
+
+        return dict(fallback)
 
     async def _vision_json_multi(
         self,
@@ -643,61 +1263,20 @@ class OpenAICompatibleVisionOCR:
         fallback: dict,
         max_tokens: int = 4096,
     ) -> dict:
-        """Multi-image Vision call with the same primary -> fallback retry chain.
-
-        Raises ``RuntimeError`` with a clear diagnostic when both endpoints fail
-        so bot/API callers can log it without crashing the polling loop.
-        """
-        try:
-            return await self._post_vision_multi(
-                base_url=self.api_base_url,
-                api_key=self.api_key,
-                model=self.model,
+        """Multi-image Vision call with primary -> fallback failover + 429/503/empty backoff."""
+        return await self._call_with_backoff_and_fallback(
+            lambda base_url, api_key, model: self._post_vision_multi(
+                base_url=base_url,
+                api_key=api_key,
+                model=model,
                 images_b64=images_b64,
                 prompt=prompt,
                 fallback=fallback,
                 max_tokens=max_tokens,
-            )
-        except Exception as primary_exc:  # noqa: BLE001
-            primary_msg = self._format_ocr_error(primary_exc)
-            logger.error(
-                "Primary multi-image Vision OCR failed (%s, model=%s): %s",
-                self.api_base_url,
-                self.model,
-                primary_msg,
-            )
-            has_fallback = bool(
-                self.fallback_base_url or self.fallback_model or self.fallback_api_key
-            )
-            if has_fallback:
-                fb_url = self.fallback_base_url or self.api_base_url
-                fb_key = self.fallback_api_key or self.api_key
-                fb_model = self.fallback_model or self.model
-                logger.warning(
-                    "Retrying multi-image Vision OCR with fallback endpoint (%s, model=%s)",
-                    fb_url,
-                    fb_model,
-                )
-                try:
-                    return await self._post_vision_multi(
-                        base_url=fb_url,
-                        api_key=fb_key,
-                        model=fb_model,
-                        images_b64=images_b64,
-                        prompt=prompt,
-                        fallback=fallback,
-                        max_tokens=max_tokens,
-                    )
-                except Exception as fb_exc:  # noqa: BLE001
-                    fb_msg = self._format_ocr_error(fb_exc)
-                    logger.error(
-                        "Fallback multi-image Vision OCR failed (%s, model=%s): %s",
-                        fb_url,
-                        fb_model,
-                        fb_msg,
-                    )
-                    raise RuntimeError(fb_msg) from fb_exc
-            raise RuntimeError(primary_msg) from primary_exc
+            ),
+            fallback,
+            label="multi-image Vision OCR",
+        )
 
 
     async def _post_vision(
@@ -746,6 +1325,8 @@ class OpenAICompatibleVisionOCR:
         resp.raise_for_status()
         data = resp.json()
         content = data["choices"][0]["message"]["content"]
+        if _is_empty_vision_content(content):
+            raise _EmptyOCRResponseError("Vision OCR returned empty JSON response")
         return _parse_json_safe(content, fallback or {})
 
     @staticmethod
@@ -774,63 +1355,21 @@ class OpenAICompatibleVisionOCR:
         mime_type: str = "image/png",
         max_tokens: int = 512,
     ) -> dict:
-        """Send one image + prompt to primary Vision API, with fallback endpoint retry.
-
-        Raises ``RuntimeError`` with a clear HTTP/API diagnostic message if both
-        primary and fallback fail so callers can surface the real error to users.
-        """
-        try:
-            return await self._post_vision(
-                base_url=self.api_base_url,
-                api_key=self.api_key,
-                model=self.model,
+        """Send one image + prompt to primary Vision API with fallback + 429/503/empty backoff."""
+        return await self._call_with_backoff_and_fallback(
+            lambda base_url, api_key, model: self._post_vision(
+                base_url=base_url,
+                api_key=api_key,
+                model=model,
                 image_b64=image_b64,
                 prompt=prompt,
                 mime_type=mime_type,
                 max_tokens=max_tokens,
                 fallback=fallback,
-            )
-        except Exception as primary_exc:  # noqa: BLE001
-            primary_msg = self._format_ocr_error(primary_exc)
-            logger.error(
-                "Primary Vision OCR failed (%s, model=%s): %s",
-                self.api_base_url,
-                self.model,
-                primary_msg,
-            )
-            has_fallback = bool(
-                self.fallback_base_url or self.fallback_model or self.fallback_api_key
-            )
-            if has_fallback:
-                fb_url = self.fallback_base_url or self.api_base_url
-                fb_key = self.fallback_api_key or self.api_key
-                fb_model = self.fallback_model or self.model
-                logger.warning(
-                    "Retrying Vision OCR with fallback endpoint (%s, model=%s)",
-                    fb_url,
-                    fb_model,
-                )
-                try:
-                    return await self._post_vision(
-                        base_url=fb_url,
-                        api_key=fb_key,
-                        model=fb_model,
-                        image_b64=image_b64,
-                        prompt=prompt,
-                        mime_type=mime_type,
-                        max_tokens=max_tokens,
-                        fallback=fallback,
-                    )
-                except Exception as fb_exc:  # noqa: BLE001
-                    fb_msg = self._format_ocr_error(fb_exc)
-                    logger.error(
-                        "Fallback Vision OCR failed (%s, model=%s): %s",
-                        fb_url,
-                        fb_model,
-                        fb_msg,
-                    )
-                    raise RuntimeError(fb_msg) from fb_exc
-            raise RuntimeError(primary_msg) from primary_exc
+            ),
+            fallback,
+            label="Vision OCR",
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -841,8 +1380,13 @@ class OpenAICompatibleVisionOCR:
 class MockOCRProvider:
     """Deterministic stub used when ``OCR_MODE=mock``. No network calls."""
 
-    def __init__(self, default_name: str = "Mock O'quvchi"):
+    def __init__(
+        self,
+        default_name: str = "Mock O'quvchi",
+        default_variant: str | None = None,
+    ):
         self.default_name = default_name
+        self.default_variant = parse_variant_label(default_variant)
 
     async def extract_name_and_open_answers(
         self,
@@ -865,14 +1409,32 @@ class MockOCRProvider:
             "open_answers": open_answers,
         }
 
+    async def extract_header_variant(
+        self, header_crop_bytes: bytes | None
+    ) -> str | None:
+        return self.default_variant
+
+    async def extract_header_variant_with_confidence(
+        self, header_crop_bytes: bytes | None
+    ) -> tuple[str | None, float]:
+        return (self.default_variant, 0.99 if self.default_variant else 0.0)
+
     async def extract_full_sheet(
         self,
         image_bytes: bytes,
         sections: list[dict],
         answer_key: dict,
+        *,
+        closed_questions: list[str] | None = None,
+        open_questions: list[str] | None = None,
     ) -> dict:
         """Deterministic offline stub for non-ArUco full-sheet scanning."""
-        _, closed_map, open_labels = _describe_expected_questions(sections, answer_key)
+        _, closed_map, open_labels = _resolve_expected_for_ocr(
+            sections,
+            answer_key,
+            closed_questions=closed_questions,
+            open_questions=open_questions,
+        )
         closed_answers = {
             q: {"selected": "A", "confidence": 0.95} for q in closed_map
         }
@@ -882,6 +1444,7 @@ class MockOCRProvider:
         return {
             "student_name": self.default_name,
             "name_confidence": 0.99,
+            "variant": self.default_variant,
             "closed_answers": closed_answers,
             "open_answers": open_answers,
         }

@@ -79,7 +79,7 @@ def match_student_name(
         return ocr_name
 
     norm_ocr = _normalize_name(ocr_name)
-    if not norm_ocr:
+    if not norm_ocr or norm_ocr.startswith("nomalum") or norm_ocr in ("unknown", "null", "none"):
         return ocr_name
 
     best_name: str | None = None
@@ -96,3 +96,47 @@ def match_student_name(
     if best_name is not None and best_score >= threshold:
         return best_name
     return ocr_name
+
+
+def match_submission_to_student(
+    student_name: str,
+    linked_students: list,
+    threshold: float = 0.72,
+):
+    """Match a graded submission's ``student_name`` to a linked ``Student`` ORM row.
+
+    Checks exact normalized name first, then falls back to fuzzy matching
+    (``SequenceMatcher`` >= ``threshold``). Returns the matched ``Student`` or
+    ``None``.
+    """
+    if not student_name or not linked_students:
+        return None
+    norm_target = _normalize_name(student_name)
+    if not norm_target:
+        return None
+
+    # 1. Exact normalized match
+    for student in linked_students:
+        uid = getattr(student, "telegram_user_id", None)
+        if uid is None:
+            continue
+        cand_name = str(getattr(student, "full_name", "") or "")
+        if _normalize_name(cand_name) == norm_target:
+            return student
+
+    # 2. Fuzzy match fallback
+    best_student = None
+    best_score = 0.0
+    for student in linked_students:
+        uid = getattr(student, "telegram_user_id", None)
+        if uid is None:
+            continue
+        cand_name = str(getattr(student, "full_name", "") or "")
+        score = _score_candidate(student_name, cand_name)
+        if score > best_score:
+            best_score = score
+            best_student = student
+
+    if best_student is not None and best_score >= threshold:
+        return best_student
+    return None

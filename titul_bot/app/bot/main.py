@@ -22,13 +22,17 @@ from app.services.cleanup_service import cleanup_old_files
 from app.bot.handlers.exam import router as exam_router
 from app.bot.handlers.scan import router as scan_router
 from app.bot.handlers.export import router as export_router
+from app.bot.middlewares.access import AccessControlMiddleware
 
 logger = logging.getLogger(__name__)
 
 
 def build_dispatcher() -> Dispatcher:
-    """Create and configure the Dispatcher with all routers."""
+    """Create and configure the Dispatcher with middlewares and all routers."""
     dp = Dispatcher(storage=MemoryStorage())
+    access_mw = AccessControlMiddleware()
+    dp.message.outer_middleware.register(access_mw)
+    dp.callback_query.outer_middleware.register(access_mw)
     dp.include_router(exam_router)
     dp.include_router(scan_router)
     dp.include_router(export_router)

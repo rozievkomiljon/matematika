@@ -15,6 +15,7 @@ Supported answer shapes:
 from __future__ import annotations
 
 import re
+from functools import lru_cache
 from typing import Any
 
 from sympy import E, simplify
@@ -180,19 +181,13 @@ def _parse_pair(s: str):
 # Core equivalence
 # ---------------------------------------------------------------------------
 
-def are_math_equivalent(student_ans: Any, correct_ans: Any) -> bool:
-    """Return True if ``student_ans`` is mathematically equivalent to ``correct_ans``.
+_SIMPLE_NUM_RE = re.compile(r"^[+-]?\d+(?:\.\d+)?$")
+_SIMPLE_FRAC_RE = re.compile(r"^[+-]?\d+/[+-]?[1-9]\d*$")
 
-    Handles ``None``/empty safely (returns ``False``).  Never raises — all
-    parse/domain errors are caught and yield ``False``.
-    """
-    if student_ans is None or correct_ans is None:
-        return False
-    s = str(student_ans).strip()
-    c = str(correct_ans).strip()
-    if not s or not c:
-        return False
 
+@lru_cache(maxsize=4096)
+def _are_math_equivalent_cached(s: str, c: str) -> bool:
+    """Bounded LRU-cached SymPy equivalence check (safe for 500+ student exports)."""
     # --- Intervals: compare bracket type + each endpoint --------------------
     si = _parse_interval(s)
     ci = _parse_interval(c)
@@ -231,9 +226,20 @@ def are_math_equivalent(student_ans: Any, correct_ans: Any) -> bool:
     sn = normalize_math_str(s)
     cn = normalize_math_str(c)
 
-    # Infinity equality: oo == oo, -oo == -oo (sympy gives nan for oo - oo)
-    if sn == cn and sn in ("oo", "-oo"):
+    # Fast exact-match path for valid simple numbers/fractions (avoids SymPy overhead)
+    if sn == cn and (
+        sn in ("oo", "-oo")
+        or _SIMPLE_NUM_RE.match(sn)
+        or _SIMPLE_FRAC_RE.match(sn)
+    ):
         return True
+
+    # Fast numeric mismatch path for two distinct simple integers/decimals
+    if _SIMPLE_NUM_RE.match(sn) and _SIMPLE_NUM_RE.match(cn):
+        try:
+            return abs(float(sn) - float(cn)) < 1e-9
+        except ValueError:
+            pass
 
     e1, err1 = _safe_parse(sn)
     e2, err2 = _safe_parse(cn)
@@ -255,6 +261,24 @@ def are_math_equivalent(student_ans: Any, correct_ans: Any) -> bool:
         return abs(v1 - v2) < 1e-6
     except Exception:  # noqa: BLE001
         return False
+
+
+def are_math_equivalent(student_ans: Any, correct_ans: Any) -> bool:
+    """Return True if ``student_ans`` is mathematically equivalent to ``correct_ans``.
+
+    Handles ``None``/empty safely (returns ``False``).  Never raises — all
+    parse/domain errors are caught and yield ``False``.
+    """
+    if student_ans is None or correct_ans is None:
+        return False
+    s = str(student_ans).strip()
+    c = str(correct_ans).strip()
+    if not s or not c:
+        return False
+    return _are_math_equivalent_cached(s, c)
+
+
+is_equivalent = are_math_equivalent
 
 
 # ---------------------------------------------------------------------------

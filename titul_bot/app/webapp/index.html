@@ -3,427 +3,1077 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
-  <title>Titul Varaq — Jonli Skaner</title>
+  <title>Titul Varaq — Skaner &amp; Natijalar</title>
   <script src="https://telegram.org/js/telegram-web-app.js"></script>
   <style>
+    :root {
+      --bg: #0b0e14;
+      --surface: #141923;
+      --surface2: #1c2331;
+      --border: #2a3345;
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+      --accent: #10b981;
+      --accent-dark: #059669;
+      --danger: #ef4444;
+      --warn: #f59e0b;
+      --blue: #3b82f6;
+    }
     * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
     html, body {
       margin: 0; padding: 0; width: 100%; height: 100%;
-      background: #0b0c10; color: #fff;
-      font-family: system-ui, -apple-system, sans-serif;
+      background: var(--bg); color: var(--text);
+      font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
       overflow: hidden;
     }
     body { display: flex; flex-direction: column; }
 
-    /* Camera view */
+    /* Locked screen */
+    #lock-screen {
+      display: none; position: fixed; inset: 0; z-index: 200;
+      background: var(--bg); align-items: center; justify-content: center;
+      padding: 24px; text-align: center; flex-direction: column; gap: 12px;
+    }
+    .lock-icon { font-size: 48px; }
+    .lock-msg { font-size: 16px; color: var(--text); font-weight: 600; max-width: 320px; line-height: 1.45; }
+    .lock-actions { display: none; gap: 8px; margin-top: 8px; flex-wrap: wrap; justify-content: center; }
+
+    /* Top bar */
+    #topbar {
+      display: flex; align-items: center; justify-content: space-between;
+      gap: 8px; padding: 10px 12px;
+      background: var(--surface); border-bottom: 1px solid var(--border);
+      flex-shrink: 0;
+    }
+    .brand { font-weight: 800; font-size: 15px; display: flex; align-items: center; gap: 6px; white-space: nowrap; }
+    .exam-select {
+      flex: 1; max-width: 240px; min-width: 0;
+      background: var(--surface2); color: var(--text);
+      border: 1px solid var(--border); border-radius: 10px;
+      padding: 7px 10px; font-size: 13px; font-weight: 600;
+    }
+
+    /* Tab views */
+    .tab-pane { display: none; flex: 1; flex-direction: column; overflow: hidden; }
+    .tab-pane.active { display: flex; }
+
+    /* Camera Scanner */
     #camera-wrap {
       position: relative; flex: 1; background: #000;
-      display: flex; align-items: center; justify-content: center;
-      overflow: hidden;
+      display: flex; align-items: center; justify-content: center; overflow: hidden;
     }
     video { width: 100%; height: 100%; object-fit: cover; }
     canvas { display: none; }
-
-    /* A4 alignment overlay */
     #a4-guide {
-      position: absolute; inset: 0;
-      display: flex; align-items: center; justify-content: center;
+      position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
       pointer-events: none;
     }
     .a4-frame {
-      border: 2px solid rgba(0, 255, 128, 0.75);
-      border-radius: 6px;
-      aspect-ratio: 210 / 297;
-      width: min(82%, calc(76vh * 210 / 297));
-      max-height: 86%;
-      box-shadow: 0 0 0 9999px rgba(0, 0, 0, 0.35), 0 0 20px rgba(0, 255, 128, 0.3);
+      border: 2px solid rgba(16, 185, 129, 0.8); border-radius: 8px;
+      aspect-ratio: 210 / 297; width: min(82%, calc(68vh * 210 / 297)); max-height: 86%;
+      box-shadow: 0 0 0 9999px rgba(0, 0, 0, 0.42), 0 0 22px rgba(16, 185, 129, 0.25);
       position: relative;
     }
-    .corner { position: absolute; width: 28px; height: 28px; border: 4px solid #00ff80; }
-    .corner.tl { top: -3px; left: -3px; border-right: none; border-bottom: none; border-radius: 6px 0 0 0; }
-    .corner.tr { top: -3px; right: -3px; border-left: none; border-bottom: none; border-radius: 0 6px 0 0; }
-    .corner.bl { bottom: -3px; left: -3px; border-right: none; border-top: none; border-radius: 0 0 0 6px; }
-    .corner.br { bottom: -3px; right: -3px; border-left: none; border-top: none; border-radius: 0 0 6px 0; }
+    .corner { position: absolute; width: 26px; height: 26px; border: 4px solid #10b981; }
+    .corner.tl { top: -3px; left: -3px; border-right: none; border-bottom: none; border-radius: 8px 0 0 0; }
+    .corner.tr { top: -3px; right: -3px; border-left: none; border-bottom: none; border-radius: 0 8px 0 0; }
+    .corner.bl { bottom: -3px; left: -3px; border-right: none; border-top: none; border-radius: 0 0 0 8px; }
+    .corner.br { bottom: -3px; right: -3px; border-left: none; border-top: none; border-radius: 0 0 8px 0; }
     .a4-label {
       position: absolute; top: 10px; left: 50%; transform: translateX(-50%);
-      white-space: nowrap; font-size: 12px; font-weight: 700; color: #00ff80;
-      background: rgba(0, 0, 0, 0.65); padding: 4px 10px;
-      border-radius: 12px; border: 1px solid #00ff80;
+      white-space: nowrap; font-size: 11px; font-weight: 700; color: #10b981;
+      background: rgba(0, 0, 0, 0.72); padding: 4px 10px;
+      border-radius: 999px; border: 1px solid rgba(16, 185, 129, 0.7);
+    }
+    .cam-top-actions {
+      position: absolute; top: 10px; right: 10px; display: flex; gap: 8px; z-index: 5;
+    }
+    .icon-pill {
+      background: rgba(15, 23, 42, 0.8); color: #fff; border: 1px solid rgba(255,255,255,0.2);
+      border-radius: 999px; padding: 6px 11px; font-size: 12px; font-weight: 700; cursor: pointer;
     }
 
-    /* Controls */
+    #session-strip {
+      display: none; gap: 6px; padding: 6px 10px; overflow-x: auto;
+      background: var(--surface); border-top: 1px solid var(--border); flex-shrink: 0;
+    }
+    .scan-chip {
+      flex-shrink: 0; background: var(--surface2); border: 1px solid var(--border);
+      border-radius: 999px; padding: 4px 10px; font-size: 12px; cursor: pointer; white-space: nowrap;
+    }
+    .scan-chip strong { color: var(--accent); }
+
     #controls {
-      padding: 14px; display: flex; gap: 10px; justify-content: center;
-      background: #0b0c10;
+      padding: 10px 12px; display: flex; gap: 8px; align-items: center;
+      background: var(--surface); flex-shrink: 0;
     }
     .btn-capture {
-      flex: 1; height: 58px; border: none; border-radius: 30px;
-      background: #ff4757; color: #fff; font-size: 18px; font-weight: 800;
-      cursor: pointer; box-shadow: 0 0 18px rgba(255, 71, 87, 0.45);
+      flex: 1; height: 50px; border: none; border-radius: 25px;
+      background: #ef4444; color: #fff; font-size: 16px; font-weight: 800;
+      cursor: pointer; box-shadow: 0 0 14px rgba(239, 68, 68, 0.4);
     }
-    .btn-capture:active { transform: scale(0.97); background: #ff6b81; }
     .btn-capture:disabled { opacity: 0.5; cursor: not-allowed; }
+    .btn-file {
+      height: 50px; padding: 0 14px; border-radius: 25px;
+      background: var(--surface2); color: var(--text); border: 1px solid var(--border);
+      font-size: 13px; font-weight: 700; cursor: pointer; display: flex; align-items: center;
+    }
 
-    /* Result card (shown after scan) */
+    /* Scan Result Card */
     #result-wrap {
-      display: none; flex: 1; padding: 16px; overflow-y: auto; background: #0b0c10;
+      display: none; flex: 1; padding: 14px; overflow-y: auto; background: var(--bg);
     }
-    .result-card {
-      background: #1a1b26; border: 1px solid #2d3436;
-      border-radius: 16px; padding: 18px;
+    .card {
+      background: var(--surface); border: 1px solid var(--border);
+      border-radius: 14px; padding: 16px; margin-bottom: 12px;
     }
-    .result-header { display: flex; align-items: center; gap: 10px; margin-bottom: 12px; }
     .result-badge {
-      background: #00ff80; color: #0b0c10; font-weight: 900;
-      font-size: 12px; padding: 4px 10px; border-radius: 20px;
+      display: inline-block; background: var(--accent); color: #06281e;
+      font-weight: 800; font-size: 11px; padding: 3px 9px; border-radius: 999px;
     }
-    .result-title { font-size: 18px; font-weight: 800; }
-    .result-score { font-size: 32px; font-weight: 900; letter-spacing: -0.5px; }
-    .result-score span { font-size: 16px; font-weight: 600; opacity: 0.8; }
-    .result-meta {
-      font-size: 14px; color: #b2bec3; margin-top: 8px;
-      display: flex; flex-direction: column; gap: 4px;
-    }
-    .filename-box {
-      font-size: 12px; font-family: monospace; background: #0b0c10;
-      border: 1px dashed #2d3436; border-radius: 8px; padding: 8px 10px;
-      word-break: break-all; color: #00ff80; margin-top: 10px;
-    }
-
-    .btn-row { display: flex; gap: 8px; margin-top: 14px; }
-    .btn {
-      flex: 1; height: 48px; border: none; border-radius: 12px;
-      font-size: 14px; font-weight: 700; cursor: pointer;
-      display: flex; align-items: center; justify-content: center; gap: 6px;
-    }
-    .btn-edit { background: #2d3436; color: #fff; border: 1px solid #4b5563; }
-    .btn-edit:active { background: #3d424a; }
-    .btn-next { background: #00ff80; color: #0b0c10; }
-    .btn-next:active { background: #33ff99; }
-
+    .result-score { font-size: 28px; font-weight: 900; margin-top: 6px; }
+    .result-score span { font-size: 15px; font-weight: 600; color: var(--muted); }
+    .result-meta { font-size: 13px; color: var(--muted); margin-top: 8px; line-height: 1.5; }
     .anomalies {
-      margin-top: 12px; padding: 10px 12px;
-      background: rgba(255, 71, 87, 0.1);
-      border: 1px dashed #ff4757; border-radius: 10px;
+      margin-top: 10px; padding: 9px 11px; background: rgba(239, 68, 68, 0.12);
+      border: 1px dashed var(--danger); border-radius: 10px; font-size: 12px; color: #fca5a5;
     }
-    .anomalies-title {
-      font-size: 12px; font-weight: 800; color: #ff4757;
-      margin-bottom: 4px; text-transform: uppercase; letter-spacing: 0.5px;
+    .btn-row { display: flex; gap: 8px; margin-top: 12px; flex-wrap: wrap; }
+    .btn {
+      flex: 1; min-width: 110px; height: 42px; border: none; border-radius: 10px;
+      font-size: 13px; font-weight: 700; cursor: pointer;
+      display: inline-flex; align-items: center; justify-content: center; gap: 5px;
     }
-    .anomalies-list { font-size: 13px; color: #ff7675; line-height: 1.5; }
+    .btn-primary { background: var(--accent); color: #052e1f; }
+    .btn-secondary { background: var(--surface2); color: var(--text); border: 1px solid var(--border); }
+    .btn-danger { background: rgba(239, 68, 68, 0.16); color: #fca5a5; border: 1px solid var(--danger); }
 
-    /* Edit overlay */
-    #edit-wrap {
-      display: none; position: fixed; inset: 0;
-      background: rgba(0, 0, 0, 0.85); z-index: 50;
-      flex-direction: column; justify-content: center; padding: 20px;
+    /* Scrollable content panes (Results & Groups) */
+    .scroll-pane { flex: 1; overflow-y: auto; padding: 12px; }
+    .kpi-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px; margin-bottom: 10px; }
+    .kpi {
+      background: var(--surface); border: 1px solid var(--border);
+      border-radius: 12px; padding: 10px 12px;
     }
-    .edit-card {
-      background: #1a1b26; border: 1px solid #2d3436;
-      border-radius: 16px; padding: 20px;
+    .kpi-label { font-size: 11px; color: var(--muted); font-weight: 600; }
+    .kpi-val { font-size: 20px; font-weight: 800; margin-top: 2px; }
+
+    .toolbar { display: flex; gap: 8px; margin-bottom: 10px; flex-wrap: wrap; }
+    .input {
+      width: 100%; background: var(--surface); color: var(--text);
+      border: 1px solid var(--border); border-radius: 10px; padding: 9px 11px; font-size: 13px;
     }
-    .edit-field { margin-bottom: 14px; }
-    .edit-field label { display: block; font-size: 13px; color: #b2bec3; margin-bottom: 6px; }
-    .edit-field input {
-      width: 100%; height: 44px; border: 1px solid #2d3436; border-radius: 10px;
-      background: #0b0c10; color: #fff; font-size: 16px; padding: 0 12px;
+    .pill-row { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 10px; }
+    .pill {
+      background: var(--surface2); color: var(--muted); border: 1px solid var(--border);
+      border-radius: 999px; padding: 5px 11px; font-size: 12px; font-weight: 700; cursor: pointer;
     }
-    .edit-actions { display: flex; gap: 10px; margin-top: 18px; }
-    .btn-save {
-      background: #00ff80; color: #0b0c10; border: none;
-      border-radius: 12px; height: 46px; font-weight: 800; cursor: pointer; flex: 1;
+    .pill.active { background: var(--accent); color: #052e1f; border-color: var(--accent); }
+
+    /* Results table */
+    .table-wrap {
+      background: var(--surface); border: 1px solid var(--border);
+      border-radius: 12px; overflow-x: auto;
     }
-    .btn-cancel {
-      background: #2d3436; color: #fff; border: none;
-      border-radius: 12px; height: 46px; font-weight: 700; cursor: pointer; flex: 1;
+    table { width: 100%; border-collapse: collapse; font-size: 12px; }
+    th, td { padding: 9px 8px; text-align: left; border-bottom: 1px solid var(--border); white-space: nowrap; }
+    th { color: var(--muted); font-size: 11px; font-weight: 700; background: var(--surface2); }
+    tr:last-child td { border-bottom: none; }
+    tr.clickable { cursor: pointer; }
+    tr.clickable:active { background: var(--surface2); }
+    .grade-pill {
+      display: inline-block; padding: 2px 7px; border-radius: 6px;
+      font-weight: 800; font-size: 11px; background: rgba(16, 185, 129, 0.16); color: var(--accent);
+    }
+    .grade-pill.warn { background: rgba(245, 158, 11, 0.18); color: #fcd34d; }
+    .grade-pill.bad { background: rgba(239, 68, 68, 0.18); color: #fca5a5; }
+
+    /* Bottom Navigation */
+    #bottom-nav {
+      display: flex; background: var(--surface); border-top: 1px solid var(--border);
+      flex-shrink: 0; padding-bottom: env(safe-area-inset-bottom, 0px);
+    }
+    .nav-btn {
+      flex: 1; padding: 9px 4px; background: transparent; border: none; color: var(--muted);
+      font-size: 11px; font-weight: 700; cursor: pointer;
+      display: flex; flex-direction: column; align-items: center; gap: 3px;
+    }
+    .nav-btn .ico { font-size: 18px; }
+    .nav-btn.active { color: var(--accent); }
+
+    /* Modals */
+    .modal {
+      display: none; position: fixed; inset: 0; z-index: 100;
+      background: rgba(0, 0, 0, 0.82); padding: 16px;
+      align-items: center; justify-content: center;
+    }
+    .modal.open { display: flex; }
+    .modal-box {
+      width: 100%; max-width: 440px; max-height: 88vh; overflow-y: auto;
+      background: var(--surface); border: 1px solid var(--border);
+      border-radius: 16px; padding: 16px;
+    }
+    .modal-title { font-size: 16px; font-weight: 800; margin-bottom: 10px; }
+    label.lbl { display: block; font-size: 12px; color: var(--muted); margin: 8px 0 4px; font-weight: 600; }
+
+    .q-grid {
+      display: grid; grid-template-columns: repeat(5, 1fr); gap: 6px; margin-top: 8px;
+    }
+    .q-chip {
+      border: 1px solid var(--border); border-radius: 8px; padding: 6px 4px;
+      font-size: 11px; font-weight: 700; text-align: center; cursor: pointer;
+      background: var(--surface2); color: var(--text);
+    }
+    .q-chip.ok { border-color: rgba(16, 185, 129, 0.6); background: rgba(16, 185, 129, 0.14); color: #6ee7b7; }
+    .q-chip.bad { border-color: rgba(239, 68, 68, 0.7); background: rgba(239, 68, 68, 0.16); color: #fca5a5; }
+    .roster-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; max-height: 90px; overflow-y: auto; }
+    .r-chip {
+      background: var(--surface2); border: 1px solid var(--border); color: var(--text);
+      border-radius: 999px; padding: 4px 9px; font-size: 11px; cursor: pointer;
     }
 
+    #spinner {
+      display: none; position: fixed; inset: 0; background: rgba(0, 0, 0, 0.7);
+      z-index: 150; align-items: center; justify-content: center; flex-direction: column; gap: 10px;
+    }
+    .spin-ring {
+      width: 44px; height: 44px; border: 4px solid rgba(16, 185, 129, 0.25);
+      border-top-color: var(--accent); border-radius: 50%; animation: spin 0.8s linear infinite;
+    }
+    @keyframes spin { to { transform: rotate(360deg); } }
     .toast {
-      position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%);
-      background: #00ff80; color: #0b0c10; padding: 10px 20px;
-      border-radius: 30px; font-weight: 800; font-size: 14px;
-      display: none; z-index: 60;
+      position: fixed; bottom: 72px; left: 50%; transform: translateX(-50%);
+      background: #1e293b; color: #fff; border: 1px solid var(--accent);
+      padding: 9px 15px; border-radius: 999px; font-size: 13px; font-weight: 600;
+      z-index: 180; display: none; white-space: nowrap;
     }
-
-    .spinner {
-      position: fixed; top: 50%; left: 50%; transform: translate(-50%, -50%);
-      width: 38px; height: 38px;
-      border: 4px solid rgba(0, 255, 128, 0.3); border-top-color: #00ff80;
-      border-radius: 50%; animation: spin 0.8s linear infinite;
-      display: none; z-index: 70;
-    }
-    @keyframes spin { to { transform: translate(-50%, -50%) rotate(360deg); } }
   </style>
 </head>
 <body>
+  <div id="lock-screen">
+    <div class="lock-icon" id="lock-icon">🔒</div>
+    <div class="lock-msg" id="lock-msg">Bu tizim yopiq. Foydalanish uchun admin ruxsati kerak.</div>
+    <div class="lock-actions" id="lock-actions">
+      <button id="btnReinitApp" class="btn btn-primary" type="button">🔄 Qayta yuklash</button>
+      <button id="btnCloseApp" class="btn btn-secondary" type="button" style="display:none;">✖️ Ilovani yopish</button>
+    </div>
+  </div>
 
-  <!-- Camera view -->
-  <div id="camera-wrap">
-    <video id="video" playsinline autoplay muted></video>
-    <canvas id="canvas" width="1240" height="1754"></canvas>
-    <div id="a4-guide">
-      <div class="a4-frame">
-        <div class="corner tl"></div>
-        <div class="corner tr"></div>
-        <div class="corner bl"></div>
-        <div class="corner br"></div>
-        <div class="a4-label">A4 VARAQNI RAMKAGA TO'G'RILANG</div>
+  <div id="topbar">
+    <div class="brand">📐 Titul Varaq</div>
+    <select id="examSelect" class="exam-select" aria-label="Imtihon tanlash">
+      <option value="">Imtihonlar yuklanmoqda...</option>
+    </select>
+  </div>
+
+  <!-- TAB 1: CAMERA SCANNER -->
+  <section id="tab-scan" class="tab-pane active">
+    <div id="camera-wrap">
+      <video id="video" autoplay playsinline muted></video>
+      <canvas id="canvas"></canvas>
+      <div id="a4-guide">
+        <div class="a4-frame">
+          <div class="corner tl"></div><div class="corner tr"></div>
+          <div class="corner bl"></div><div class="corner br"></div>
+          <div class="a4-label">Titul varaqni ramka ichiga joylang</div>
+        </div>
+      </div>
+      <div class="cam-top-actions">
+        <button id="btnTorch" class="icon-pill" style="display:none;" type="button">🔦 Chiroq</button>
+      </div>
+    </div>
+
+    <div id="result-wrap">
+      <div class="card">
+        <span class="result-badge" id="resBadge">TEKSHIRILDI</span>
+        <div class="result-score" id="resScore">0<span> / 0 (0%)</span></div>
+        <div class="result-meta" id="resMeta"></div>
+        <div id="resAnomalies" class="anomalies" style="display:none;"></div>
+        <div class="btn-row">
+          <button id="btnEditScan" class="btn btn-secondary" type="button">✏️ Tahrirlash</button>
+          <button id="btnNextScan" class="btn btn-primary" type="button">⏭ Keyingi varaq</button>
+        </div>
+      </div>
+    </div>
+
+    <div id="session-strip"></div>
+    <div id="controls">
+      <label class="btn-file" for="fileInput">📁 Rasm</label>
+      <input id="fileInput" type="file" accept="image/*" capture="environment" style="display:none;" />
+      <button id="btnCapture" class="btn-capture" type="button">📷 Skanerlash</button>
+    </div>
+  </section>
+
+  <!-- TAB 2: FULL RESULTS & EXCEL EXPORT -->
+  <section id="tab-results" class="tab-pane">
+    <div class="scroll-pane">
+      <div class="pill-row" style="justify-content: space-between; align-items:center;">
+        <span id="modeBadge" class="result-badge">100% rejim</span>
+        <div style="display:flex; gap:6px;">
+          <button id="btnExportXlsx" class="pill active" type="button">📥 Excel (.xlsx)</button>
+          <button id="btnSendExcelBot" class="pill" type="button">✈️ Botga yuborish</button>
+        </div>
+      </div>
+      <div id="kpiGrid" class="kpi-grid"></div>
+      <div class="toolbar">
+        <input id="searchInput" class="input" type="search" placeholder="🔍 O'quvchi ismini qidirish..." />
+      </div>
+      <div class="pill-row">
+        <button class="pill active" data-filter="all" type="button">Hammasi</button>
+        <button class="pill" data-filter="review" type="button">⚠️ Tekshirish kerak</button>
+        <button id="btnRefreshResults" class="pill" type="button">🔄 Yangilash</button>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead id="resultsThead"></thead>
+          <tbody id="resultsTbody"></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 3: GROUPS & EXAMS -->
+  <section id="tab-groups" class="tab-pane">
+    <div class="scroll-pane">
+      <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
+        <strong style="font-size:15px;">👥 Mening guruhlarim</strong>
+        <button id="btnNewGroup" class="pill active" type="button">➕ Yangi guruh</button>
+      </div>
+      <div id="groupsList"></div>
+
+      <div style="margin:14px 0 8px;"><strong style="font-size:15px;">📋 Mening imtihonlarim</strong></div>
+      <div id="examsList"></div>
+    </div>
+  </section>
+
+  <!-- BOTTOM NAV -->
+  <nav id="bottom-nav">
+    <button class="nav-btn active" data-tab="tab-scan" type="button"><span class="ico">📷</span>Skaner</button>
+    <button class="nav-btn" data-tab="tab-results" type="button"><span class="ico">📊</span>Natijalar</button>
+    <button class="nav-btn" data-tab="tab-groups" type="button"><span class="ico">👥</span>Guruhlar</button>
+  </nav>
+
+  <!-- SUBMISSION EDITOR MODAL -->
+  <div id="editModal" class="modal">
+    <div class="modal-box">
+      <div class="modal-title">✏️ Natijani tahrirlash</div>
+      <label class="lbl" for="editName">Ism-familiya</label>
+      <input id="editName" class="input" type="text" placeholder="Ism va familiya" />
+      <div id="rosterChips" class="roster-chips"></div>
+
+      <div style="display:flex; gap:8px;">
+        <div style="flex:1;">
+          <label class="lbl" for="editVariant">Variant</label>
+          <select id="editVariant" class="input">
+            <option value="1">Variant 1</option>
+            <option value="2">Variant 2</option>
+            <option value="3">Variant 3</option>
+            <option value="4">Variant 4</option>
+          </select>
+        </div>
+        <div style="flex:1;">
+          <label class="lbl" for="editScore">Ball (ixtiyoriy)</label>
+          <input id="editScore" class="input" type="number" step="0.5" placeholder="Ball" />
+        </div>
+      </div>
+
+      <label class="lbl">Savollar (bosib ✅/❌ yoki javobni tuzating)</label>
+      <div id="qEditPanel" class="card" style="display:none; padding:10px; margin-top:6px;">
+        <div id="qEditTitle" style="font-size:13px; font-weight:700; margin-bottom:6px;"></div>
+        <div style="display:flex; gap:6px; align-items:center;">
+          <input id="qEditInput" class="input" type="text" placeholder="Yangi javob (A, 1/2, [1; 3))" />
+          <button id="qEditSave" class="btn btn-primary" style="min-width:74px; height:36px;" type="button">Saqlash</button>
+        </div>
+        <div class="btn-row" style="margin-top:8px;">
+          <button id="qMarkOk" class="btn btn-primary" style="height:34px;" type="button">✅ To'g'ri</button>
+          <button id="qMarkBad" class="btn btn-danger" style="height:34px;" type="button">❌ Xato</button>
+        </div>
+      </div>
+      <div id="qGrid" class="q-grid"></div>
+
+      <div class="btn-row" style="margin-top:14px;">
+        <button id="btnDeleteSub" class="btn btn-danger" type="button">🗑 O'chirish</button>
+        <button id="btnCloseEdit" class="btn btn-secondary" type="button">Yopish</button>
+        <button id="btnSaveEdit" class="btn btn-primary" type="button">💾 Saqlash</button>
       </div>
     </div>
   </div>
 
-  <div id="controls">
-    <button id="btnCapture" class="btn-capture">📷 SKANERLASH</button>
-  </div>
-
-  <div class="spinner" id="spinner"></div>
-
-  <!-- Result card -->
-  <div id="result-wrap">
-    <div class="result-card">
-      <div class="result-header">
-        <div class="result-badge">✅ SAQLANDI</div>
-        <div class="result-title">Natija</div>
-      </div>
-      <div class="result-score" id="resultScore">0<span> / 0 (0%)</span></div>
-      <div class="result-meta">
-        <span id="resultName">Ism: —</span>
-        <span id="resultWrong">Xato: —</span>
-      </div>
-      <div class="filename-box" id="resultFilename">—</div>
-      <div class="anomalies" id="anomaliesBox" style="display:none;">
-        <div class="anomalies-title">⚠️ Shubhali holatlar</div>
-        <div class="anomalies-list" id="anomaliesList"></div>
-      </div>
+  <!-- NEW GROUP MODAL -->
+  <div id="groupModal" class="modal">
+    <div class="modal-box">
+      <div class="modal-title">➕ Yangi guruh</div>
+      <label class="lbl" for="grpName">Guruh nomi</label>
+      <input id="grpName" class="input" type="text" placeholder="Masalan: M-1 (Milliy Sertifikat)" />
+      <label class="lbl" for="grpCat">Toifa</label>
+      <select id="grpCat" class="input">
+        <option value="Milliy Sertifikat">Milliy Sertifikat</option>
+        <option value="DTM">DTM</option>
+        <option value="Olimpiada">Olimpiada</option>
+        <option value="Maktab">Maktab</option>
+        <option value="Boshqa">Boshqa</option>
+      </select>
+      <label class="lbl" for="grpSched">Dars jadvali (ixtiyoriy)</label>
+      <input id="grpSched" class="input" type="text" placeholder="Dush-Chor-Jum 14:00" />
+      <label class="lbl" for="grpRoster">O'quvchilar ro'yxati (har bir ism yangi qatorda)</label>
+      <textarea id="grpRoster" class="input" rows="4" placeholder="Karimov Alisher&#10;Qodirova Malika"></textarea>
       <div class="btn-row">
-        <button id="btnEdit" class="btn btn-edit">✏️ Ism/Ball</button>
-        <button id="btnNext" class="btn btn-next">➡️ Keyingi varaq</button>
+        <button id="btnCancelGrp" class="btn btn-secondary" type="button">Bekor qilish</button>
+        <button id="btnSaveGrp" class="btn btn-primary" type="button">Saqlash</button>
       </div>
     </div>
   </div>
 
-  <!-- Edit overlay -->
-  <div id="edit-wrap">
-    <div class="edit-card">
-      <div style="font-size:18px;font-weight:800;margin-bottom:14px;">Natijani tahrirlash</div>
-      <div class="edit-field">
-        <label for="editName">Ism-familiya</label>
-        <input id="editName" type="text" />
-      </div>
-      <div class="edit-field">
-        <label for="editScore">Ball</label>
-        <input id="editScore" type="text" inputmode="decimal" />
-      </div>
-      <div class="edit-actions">
-        <button id="btnEditCancel" class="btn-cancel">Bekor qilish</button>
-        <button id="btnEditSave" class="btn-save">Saqlash</button>
-      </div>
-    </div>
+  <div id="spinner">
+    <div class="spin-ring"></div>
+    <div style="font-size:13px; font-weight:700;">Tekshirilmoqda...</div>
   </div>
-
-  <div class="toast" id="toast"></div>
+  <div id="toast" class="toast"></div>
 
 <script>
 (() => {
-  const tg = (window.Telegram && window.Telegram.WebApp) || window.TelegramWebApp || {
-    ready() {}, expand() {}, initData: ''
+  const tg = window.Telegram && window.Telegram.WebApp ? window.Telegram.WebApp : {};
+  if (tg.ready) tg.ready();
+  if (tg.expand) tg.expand();
+
+  const BASE = window.location.origin;
+  const getInitData = () => (window.Telegram && window.Telegram.WebApp && window.Telegram.WebApp.initData) || '';
+  const SESSION_EXPIRED_MSG = "Sessiya muddati tugadi. Ilovani yopib, botdan qayta oching";
+  const urlParams = new URLSearchParams(window.location.search);
+
+  let state = {
+    exams: [],
+    groups: [],
+    activeExamId: urlParams.get('exam_id') ? Number(urlParams.get('exam_id')) : null,
+    resultsData: null,
+    filter: 'all',
+    sessionScans: [],
+    editingSub: null,
+    editingQ: null,
+    stream: null,
+    torchOn: false,
   };
-  tg.ready();
-  tg.expand();
 
-  const cameraWrap = document.getElementById('camera-wrap');
-  const controls = document.getElementById('controls');
-  const video = document.getElementById('video');
-  const canvas = document.getElementById('canvas');
-  const btnCapture = document.getElementById('btnCapture');
-  const spinner = document.getElementById('spinner');
-  const resultWrap = document.getElementById('result-wrap');
-  const resultScore = document.getElementById('resultScore');
-  const resultName = document.getElementById('resultName');
-  const resultWrong = document.getElementById('resultWrong');
-  const resultFilename = document.getElementById('resultFilename');
-  const anomaliesBox = document.getElementById('anomaliesBox');
-  const anomaliesList = document.getElementById('anomaliesList');
-  const btnEdit = document.getElementById('btnEdit');
-  const btnNext = document.getElementById('btnNext');
+  const $ = id => document.getElementById(id);
+  const authHeaders = (extra = {}) => ({ 'X-Telegram-Init-Data': getInitData(), ...extra });
 
-  const editWrap = document.getElementById('edit-wrap');
-  const editName = document.getElementById('editName');
-  const editScore = document.getElementById('editScore');
-  const btnEditSave = document.getElementById('btnEditSave');
-  const btnEditCancel = document.getElementById('btnEditCancel');
-  const toast = document.getElementById('toast');
-
-  const BASE_URL = window.location.origin;
-
-  let currentSubmissionId = null;
-  let currentStudentName = '';
-  let currentScore = 0;
-  let stream = null;
-
-  function fmtNum(val) {
-    const num = Number(val);
-    if (!Number.isFinite(num)) return '0';
-    return Number.isInteger(num) ? String(num) : num.toFixed(2).replace(/\.?0+$/, '');
+  function stopCameraStream() {
+    if (state.stream) {
+      state.stream.getTracks().forEach(t => t.stop());
+      state.stream = null;
+    }
   }
+
+  function showAuthScreen({ expired = false, message = '' } = {}) {
+    stopCameraStream();
+    document.querySelectorAll('.modal.open').forEach(m => m.classList.remove('open'));
+    $('lock-icon').textContent = expired ? '⏳' : '🔒';
+    $('lock-msg').textContent = expired
+      ? SESSION_EXPIRED_MSG
+      : (message || 'Bu tizim yopiq. Foydalanish uchun admin ruxsati kerak.');
+    $('lock-actions').style.display = expired ? 'flex' : 'none';
+    if ($('btnCloseApp')) {
+      $('btnCloseApp').style.display = (expired && tg.close) ? 'inline-flex' : 'none';
+    }
+    $('lock-screen').style.display = 'flex';
+  }
+
+  $('btnReinitApp').addEventListener('click', () => {
+    $('lock-screen').style.display = 'none';
+    if (getInitData()) {
+      bootstrap();
+    } else {
+      window.location.reload();
+    }
+  });
+  $('btnCloseApp').addEventListener('click', () => {
+    if (tg.close) tg.close();
+  });
 
   function showToast(msg) {
-    toast.textContent = msg;
-    toast.style.display = 'block';
-    setTimeout(() => { toast.style.display = 'none'; }, 2200);
+    const el = $('toast');
+    el.textContent = msg;
+    el.style.display = 'block';
+    clearTimeout(el._t);
+    el._t = setTimeout(() => { el.style.display = 'none'; }, 2400);
   }
 
-  function renderResult(data) {
-    currentStudentName = data.student_name || '';
-    currentScore = Number(data.score || 0);
-    resultScore.innerHTML = `${fmtNum(data.score)}<span> / ${fmtNum(data.total)} (${data.percentage}%)</span>`;
-    resultName.textContent = `Ism: ${currentStudentName}`;
-    if (Array.isArray(data.wrong_questions)) {
-      resultWrong.textContent = `Xato: ${data.wrong_questions.join(', ') || '—'}`;
+  function setLoading(on) {
+    $('spinner').style.display = on ? 'flex' : 'none';
+  }
+
+  function fmtNum(v) {
+    const n = Number(v);
+    if (!Number.isFinite(n)) return '0';
+    return Number.isInteger(n) ? String(n) : n.toFixed(2).replace(/\.?0+$/, '');
+  }
+
+  function esc(s) {
+    return String(s ?? '').replace(/[&<>"']/g, c => ({
+      '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+    }[c]));
+  }
+
+  async function apiFetch(path, opts = {}) {
+    const headers = authHeaders(opts.headers || {});
+    const resp = await fetch(`${BASE}${path}`, { ...opts, headers });
+    if (resp.status === 401 || resp.status === 403) {
+      const err = await resp.json().catch(() => ({}));
+      const isExpired = resp.status === 401;
+      if (!opts.ignoreLock) {
+        showAuthScreen({
+          expired: isExpired,
+          message: err.detail || '',
+        });
+      }
+      throw new Error(isExpired ? SESSION_EXPIRED_MSG : (err.detail || 'Ruxsat yo\'q'));
     }
-    resultFilename.textContent = data.renamed_filename || '—';
+    if (!resp.ok) {
+      const err = await resp.json().catch(() => ({ detail: resp.statusText }));
+      throw new Error(err.detail || 'Xatolik yuz berdi');
+    }
+    return resp;
   }
 
+  // Tabs
+  function switchTab(tabId) {
+    document.querySelectorAll('.tab-pane').forEach(el => el.classList.toggle('active', el.id === tabId));
+    document.querySelectorAll('.nav-btn').forEach(b => b.classList.toggle('active', b.dataset.tab === tabId));
+    if (tabId === 'tab-results') loadExamResults();
+    if (tabId === 'tab-groups') loadGroupsAndExams();
+  }
+  document.querySelectorAll('.nav-btn').forEach(b => b.addEventListener('click', () => switchTab(b.dataset.tab)));
+
+  // Exam selector
+  function renderExamSelector() {
+    const sel = $('examSelect');
+    if (!state.exams.length) {
+      sel.innerHTML = '<option value="">Imtihon yo\'q</option>';
+      return;
+    }
+    if (!state.activeExamId || !state.exams.some(e => e.id === state.activeExamId)) {
+      state.activeExamId = state.exams[0].id;
+    }
+    sel.innerHTML = state.exams.map(e =>
+      `<option value="${e.id}" ${e.id === state.activeExamId ? 'selected' : ''}>${esc(e.title)} (${e.submission_count})</option>`
+    ).join('');
+  }
+  $('examSelect').addEventListener('change', () => {
+    state.activeExamId = Number($('examSelect').value) || null;
+    if ($('tab-results').classList.contains('active')) loadExamResults();
+  });
+
+  // Camera
   async function startCamera() {
     try {
-      stream = await navigator.mediaDevices.getUserMedia({
+      state.stream = await navigator.mediaDevices.getUserMedia({
         video: { facingMode: 'environment', width: { ideal: 1280 }, height: { ideal: 1920 } },
         audio: false,
       });
-      video.srcObject = stream;
-      await video.play();
-    } catch (err) {
-      console.error(err);
-      showToast('Kameraga kirishda xatolik');
+      const v = $('video');
+      v.srcObject = state.stream;
+      await v.play();
+      const track = state.stream.getVideoTracks()[0];
+      if (track && track.getCapabilities && track.getCapabilities().torch) {
+        $('btnTorch').style.display = 'inline-block';
+      }
+    } catch (e) {
+      showToast('Kamera ochilmadi — "📁 Rasm" dan yuklang');
     }
   }
 
-  function captureCompressedCanvas() {
-    const srcW = video.videoWidth || 1240;
-    const srcH = video.videoHeight || 1754;
-    const maxEdge = 1600;
-    const scale = Math.min(1, maxEdge / Math.max(srcW, srcH));
-    const dstW = Math.round(srcW * scale);
-    const dstH = Math.round(srcH * scale);
+  $('btnTorch').addEventListener('click', async () => {
+    const track = state.stream && state.stream.getVideoTracks()[0];
+    if (!track) return;
+    try {
+      state.torchOn = !state.torchOn;
+      await track.applyConstraints({ advanced: [{ torch: state.torchOn }] });
+      $('btnTorch').textContent = state.torchOn ? '🔦 Yoqilgan' : '🔦 Chiroq';
+    } catch (_) {}
+  });
 
-    const offscreen = document.createElement('canvas');
-    offscreen.width = dstW;
-    offscreen.height = dstH;
-    const ctx = offscreen.getContext('2d');
-    ctx.drawImage(video, 0, 0, dstW, dstH);
-    return offscreen;
+  function captureBlob() {
+    const v = $('video');
+    const srcW = v.videoWidth || 1240;
+    const srcH = v.videoHeight || 1754;
+    const scale = Math.min(1, 1600 / Math.max(srcW, srcH));
+    const c = $('canvas');
+    c.width = Math.round(srcW * scale);
+    c.height = Math.round(srcH * scale);
+    c.getContext('2d').drawImage(v, 0, 0, c.width, c.height);
+    return new Promise(res => c.toBlob(res, 'image/jpeg', 0.85));
   }
 
-  async function uploadScan() {
-    btnCapture.disabled = true;
-    spinner.style.display = 'block';
+  async function submitImageBlob(blob) {
+    if (!state.activeExamId) {
+      showToast('Avval imtihonni tanlang');
+      return;
+    }
+    $('btnCapture').disabled = true;
+    setLoading(true);
     try {
-      const compressedCanvas = captureCompressedCanvas();
-      const blob = await new Promise(res => compressedCanvas.toBlob(res, 'image/jpeg', 0.82));
       const form = new FormData();
       form.append('file', blob, 'sheet.jpg');
-
-      const urlParams = new URLSearchParams(window.location.search);
-      const examId = urlParams.get('exam_id') || '1';
-      form.append('exam_id', examId);
-      form.append('telegram_init_data', tg.initData || '');
-
-      const resp = await fetch(`${BASE_URL}/api/scan`, { method: 'POST', body: form });
-      if (!resp.ok) {
-        const err = await resp.json().catch(() => ({ detail: resp.statusText }));
-        throw new Error(err.detail || 'Skanerlashda xatolik');
-      }
+      form.append('exam_id', String(state.activeExamId));
+      form.append('telegram_init_data', getInitData());
+      const resp = await apiFetch('/api/scan', { method: 'POST', body: form });
       const data = await resp.json();
 
-      currentSubmissionId = data.submission_id;
-      renderResult(data);
-
-      if (data.anomalies && data.anomalies.length) {
-        anomaliesBox.style.display = 'block';
-        anomaliesList.innerHTML = data.anomalies.map(a => {
-          let label = `${a.question || '?'}-savol: ${a.type || ''}`;
-          if (a.type === 'double_mark') label = `${a.question}-savol: 2 ta belgilangan`;
-          if (a.type === 'blank') label = `${a.question}-savol: bo'sh`;
-          if (a.type === 'low_confidence') label = `${a.question}: tekshirish kerak`;
-          return `<div>${label}</div>`;
-        }).join('');
-      } else {
-        anomaliesBox.style.display = 'none';
-      }
-
-      cameraWrap.style.display = 'none';
-      controls.style.display = 'none';
-      resultWrap.style.display = 'block';
-      showToast('Varaq saqlandi');
-    } catch (err) {
-      console.error(err);
-      showToast(err.message || 'Xatolik yuz berdi');
+      state.sessionScans.unshift(data);
+      renderSessionStrip();
+      showScanResult(data);
+      showToast(`Saqlandi: ${data.student_name}`);
+    } catch (e) {
+      showToast(e.message || 'Skanerlash xatosi');
     } finally {
-      btnCapture.disabled = false;
-      spinner.style.display = 'none';
+      $('btnCapture').disabled = false;
+      setLoading(false);
     }
   }
 
-  async function savePatch() {
-    if (!currentSubmissionId) return;
-    const name = editName.value.trim();
-    const scoreRaw = editScore.value.trim();
-    const body = {};
-    if (name) body.student_name = name;
-    if (scoreRaw !== '') {
-      const parsed = parseFloat(scoreRaw);
-      if (Number.isNaN(parsed)) {
-        showToast("Ball raqam bo'lishi kerak");
-        return;
-      }
-      body.score = parsed;
+  function showScanResult(d) {
+    $('resScore').innerHTML = `${fmtNum(d.score)}<span> / ${fmtNum(d.total)} (${d.percentage}%)</span>`;
+    const wrongTxt = (d.wrong_questions || []).length ? d.wrong_questions.join(', ') : '—';
+    $('resMeta').innerHTML =
+      `<div>👤 <strong>${esc(d.student_name)}</strong> · 📄 Variant ${esc(d.variant)}</div>` +
+      `<div>❌ Xato: ${esc(wrongTxt)}</div>`;
+    if (d.anomalies && d.anomalies.length) {
+      $('resAnomalies').style.display = 'block';
+      $('resAnomalies').innerHTML = `⚠️ Tekshirish kerak: ${d.anomalies.map(a => esc(a.question || '?')).join(', ')}`;
+    } else {
+      $('resAnomalies').style.display = 'none';
     }
-    if (Object.keys(body).length === 0) {
-      editWrap.style.display = 'none';
+    $('camera-wrap').style.display = 'none';
+    $('controls').style.display = 'none';
+    $('result-wrap').style.display = 'block';
+    $('btnEditScan').onclick = () => openEditModalFromSub({
+      submission_id: d.submission_id,
+      student_name: d.student_name,
+      variant: d.variant,
+      score: d.score,
+      total: d.total,
+      wrong_questions: d.wrong_questions || [],
+      answers: d.answers || { closed: {}, open: {} },
+    });
+  }
+
+  function renderSessionStrip() {
+    const strip = $('session-strip');
+    if (!state.sessionScans.length) { strip.style.display = 'none'; return; }
+    strip.style.display = 'flex';
+    strip.innerHTML = `<span class="scan-chip"><strong>Skan: ${state.sessionScans.length}</strong></span>` +
+      state.sessionScans.slice(0, 12).map((s, idx) =>
+        `<span class="scan-chip" data-sidx="${idx}">${esc(s.student_name)} (${fmtNum(s.score)}/${fmtNum(s.total)})</span>`
+      ).join('');
+    strip.querySelectorAll('[data-sidx]').forEach(el => {
+      el.onclick = () => {
+        const item = state.sessionScans[Number(el.dataset.sidx)];
+        if (item) openEditModalFromSub(item);
+      };
+    });
+  }
+
+  $('btnCapture').addEventListener('click', async () => {
+    const blob = await captureBlob();
+    if (blob) await submitImageBlob(blob);
+  });
+
+  $('fileInput').addEventListener('change', async (e) => {
+    const file = e.target.files && e.target.files[0];
+    e.target.value = '';
+    if (!file) return;
+    await submitImageBlob(file);
+  });
+
+  $('btnNextScan').addEventListener('click', () => {
+    $('result-wrap').style.display = 'none';
+    $('camera-wrap').style.display = 'flex';
+    $('controls').style.display = 'flex';
+  });
+
+  // Results Tab
+  async function loadExamResults() {
+    if (!state.activeExamId) return;
+    setLoading(true);
+    try {
+      const resp = await apiFetch(`/api/webapp/exams/${state.activeExamId}/results`);
+      state.resultsData = await resp.json();
+      renderResultsView();
+    } catch (e) {
+      showToast(e.message || 'Natijalarni yuklashda xato');
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  function gradeBadgeClass(grade) {
+    if (!grade) return '';
+    if (grade.startsWith('A')) return '';
+    if (grade.startsWith('B') || grade.startsWith('C')) return 'warn';
+    return 'bad';
+  }
+
+  function renderResultsView() {
+    const d = state.resultsData;
+    if (!d) return;
+    const isRasch = Boolean(d.exam.is_rasch);
+    $('modeBadge').textContent = isRasch ? 'UZBMB 1PL Rash' : '100% rejim';
+
+    const s = d.summary;
+    $('kpiGrid').innerHTML = `
+      <div class="kpi"><div class="kpi-label">Qatnashchilar</div><div class="kpi-val">${s.count} ta</div></div>
+      <div class="kpi"><div class="kpi-label">O'rtacha foiz</div><div class="kpi-val">${fmtNum(s.avg_pct)}%</div></div>
+      <div class="kpi"><div class="kpi-label">Maksimal</div><div class="kpi-val">${fmtNum(s.max_pct)}%</div></div>
+      <div class="kpi"><div class="kpi-label">${isRasch ? "O'rtacha T-ball" : 'Mediana'}</div>
+        <div class="kpi-val">${isRasch ? (s.avg_t_score ?? '—') : fmtNum(s.median_pct) + '%'}</div></div>
+    `;
+
+    $('resultsThead').innerHTML = isRasch
+      ? `<tr><th>#</th><th>Ism</th><th>V</th><th>Ball</th><th>T-ball</th><th>Daraja</th></tr>`
+      : `<tr><th>#</th><th>Ism</th><th>V</th><th>Ball</th><th>Foiz</th><th>Xato</th></tr>`;
+
+    const q = ($('searchInput').value || '').trim().toLowerCase();
+    const rows = (d.submissions || []).filter(r => {
+      if (state.filter === 'review' && !r.needs_review) return false;
+      if (q && !(r.student_name || '').toLowerCase().includes(q)) return false;
+      return true;
+    });
+
+    if (!rows.length) {
+      $('resultsTbody').innerHTML = `<tr><td colspan="6" style="text-align:center;color:var(--muted);padding:18px;">Natija topilmadi</td></tr>`;
       return;
     }
 
-    spinner.style.display = 'block';
+    $('resultsTbody').innerHTML = rows.map(r => {
+      const warnMark = r.needs_review ? ' ⚠️' : '';
+      if (isRasch) {
+        return `<tr class="clickable" data-subid="${r.submission_id}">
+          <td>${r.rank}</td>
+          <td><strong>${esc(r.student_name)}</strong>${warnMark}</td>
+          <td>V${esc(r.variant)}</td>
+          <td>${fmtNum(r.score)}/${fmtNum(r.total)}</td>
+          <td><strong>${fmtNum(r.t_score)}</strong></td>
+          <td><span class="grade-pill ${gradeBadgeClass(r.grade)}">${esc(r.grade)}</span></td>
+        </tr>`;
+      }
+      return `<tr class="clickable" data-subid="${r.submission_id}">
+        <td>${r.rank}</td>
+        <td><strong>${esc(r.student_name)}</strong>${warnMark}</td>
+        <td>V${esc(r.variant)}</td>
+        <td>${fmtNum(r.score)}/${fmtNum(r.total)}</td>
+        <td><strong>${fmtNum(r.percentage)}%</strong></td>
+        <td>${(r.wrong_questions || []).length} ta</td>
+      </tr>`;
+    }).join('');
+
+    $('resultsTbody').querySelectorAll('tr[data-subid]').forEach(tr => {
+      tr.onclick = () => {
+        const sub = d.submissions.find(x => x.submission_id === Number(tr.dataset.subid));
+        if (sub) openEditModalFromSub(sub);
+      };
+    });
+  }
+
+  $('searchInput').addEventListener('input', renderResultsView);
+  document.querySelectorAll('[data-filter]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      state.filter = btn.dataset.filter;
+      document.querySelectorAll('[data-filter]').forEach(b => b.classList.toggle('active', b === btn));
+      renderResultsView();
+    });
+  });
+  $('btnRefreshResults').addEventListener('click', loadExamResults);
+
+  // Excel exports
+  $('btnExportXlsx').addEventListener('click', async () => {
+    if (!state.activeExamId) return;
+    setLoading(true);
     try {
-      const resp = await fetch(`${BASE_URL}/api/submissions/${currentSubmissionId}`, {
+      const resp = await apiFetch(`/api/webapp/exams/${state.activeExamId}/export.xlsx`);
+      const blob = await resp.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `exam_${state.activeExamId}_natijalar.xlsx`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      showToast('Excel fayl yuklandi');
+    } catch (e) {
+      showToast(e.message || 'Excel yuklashda xato');
+    } finally {
+      setLoading(false);
+    }
+  });
+
+  $('btnSendExcelBot').addEventListener('click', async () => {
+    if (!state.activeExamId) return;
+    setLoading(true);
+    try {
+      await apiFetch(`/api/webapp/exams/${state.activeExamId}/send-excel`, { method: 'POST' });
+      showToast('Excel bot chatga yuborildi!');
+    } catch (e) {
+      showToast(e.message || 'Botga yuborib bo\'lmadi');
+    } finally {
+      setLoading(false);
+    }
+  });
+
+  // Submission Editor Modal
+  async function openEditModalFromSub(sub) {
+    if (!state.resultsData && state.activeExamId) {
+      try {
+        const resp = await apiFetch(`/api/webapp/exams/${state.activeExamId}/results`);
+        state.resultsData = await resp.json();
+      } catch (_) {}
+    }
+    state.editingSub = JSON.parse(JSON.stringify(sub));
+    state.editingQ = null;
+    $('qEditPanel').style.display = 'none';
+    $('editName').value = sub.student_name || '';
+    $('editVariant').value = String(sub.variant || '1');
+    $('editScore').value = fmtNum(sub.score);
+
+    const roster = (state.resultsData && state.resultsData.exam && state.resultsData.exam.roster) || [];
+    $('rosterChips').innerHTML = roster.map(n =>
+      `<span class="r-chip">${esc(n)}</span>`
+    ).join('');
+    $('rosterChips').querySelectorAll('.r-chip').forEach(ch => {
+      ch.onclick = () => { $('editName').value = ch.textContent; };
+    });
+
+    renderQuestionGrid();
+    $('editModal').classList.add('open');
+  }
+
+  function renderQuestionGrid() {
+    const sub = state.editingSub;
+    if (!sub) return;
+    const wrongSet = new Set((sub.wrong_questions || []).map(String));
+    const closed = (sub.answers && sub.answers.closed) || {};
+    const open = (sub.answers && sub.answers.open) || {};
+    const examQs = (state.resultsData && state.resultsData.exam && state.resultsData.exam.questions) || [];
+    const labels = examQs.length
+      ? examQs.map(x => String(x.q))
+      : [...Object.keys(closed), ...Object.keys(open)];
+
+    $('qGrid').innerHTML = labels.map(q => {
+      const isBad = wrongSet.has(q);
+      const ans = closed[q] ?? open[q] ?? '';
+      return `<div class="q-chip ${isBad ? 'bad' : 'ok'}" data-q="${esc(q)}">${esc(q)}${ans ? ': ' + esc(ans) : ''}</div>`;
+    }).join('');
+
+    $('qGrid').querySelectorAll('.q-chip').forEach(el => {
+      el.onclick = () => openQuestionEditor(el.dataset.q);
+    });
+  }
+
+  function openQuestionEditor(q) {
+    const sub = state.editingSub;
+    state.editingQ = q;
+    const closed = (sub.answers && sub.answers.closed) || {};
+    const open = (sub.answers && sub.answers.open) || {};
+    const curAns = closed[q] ?? open[q] ?? '';
+    $('qEditTitle').textContent = `${q}-savol (Hozirgi javob: ${curAns || "bo'sh"})`;
+    $('qEditInput').value = curAns;
+    $('qEditPanel').style.display = 'block';
+  }
+
+  async function patchQuestion(payload) {
+    if (!state.editingSub) return;
+    setLoading(true);
+    try {
+      const resp = await apiFetch(`/api/submissions/${state.editingSub.submission_id}`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(body),
+        body: JSON.stringify(payload),
       });
-      if (!resp.ok) throw new Error('Tahrirlashda xatolik');
-      const data = await resp.json();
-      renderResult(data);
-      editWrap.style.display = 'none';
-      showToast('Yangilandi');
-    } catch (err) {
-      showToast(err.message || 'Xatolik');
+      const updated = await resp.json();
+      state.editingSub = { ...state.editingSub, ...updated };
+      $('editScore').value = fmtNum(updated.score);
+      $('editVariant').value = String(updated.variant || '1');
+      renderQuestionGrid();
+      if ($('tab-results').classList.contains('active')) await loadExamResults();
+      showToast('Savol yangilandi');
+    } catch (e) {
+      showToast(e.message || 'Saqlashda xato');
     } finally {
-      spinner.style.display = 'none';
+      setLoading(false);
     }
   }
 
-  btnCapture.addEventListener('click', uploadScan);
+  $('qEditSave').onclick = () => {
+    const val = $('qEditInput').value.trim();
+    if (!state.editingQ || !val) return;
+    patchQuestion({ question_updates: { [state.editingQ]: val } });
+  };
+  $('qMarkOk').onclick = () => {
+    if (!state.editingQ) return;
+    patchQuestion({ question_updates: { [state.editingQ]: true } });
+  };
+  $('qMarkBad').onclick = () => {
+    if (!state.editingQ) return;
+    patchQuestion({ question_updates: { [state.editingQ]: false } });
+  };
 
-  btnNext.addEventListener('click', () => {
-    resultWrap.style.display = 'none';
-    cameraWrap.style.display = 'flex';
-    controls.style.display = 'flex';
-    currentSubmissionId = null;
-    btnCapture.disabled = false;
-  });
+  $('btnSaveEdit').onclick = async () => {
+    if (!state.editingSub) return;
+    const body = {};
+    const nm = $('editName').value.trim();
+    if (nm && nm !== state.editingSub.student_name) body.student_name = nm;
+    const v = $('editVariant').value;
+    if (v && v !== String(state.editingSub.variant || '1')) body.variant = v;
+    const scRaw = $('editScore').value.trim();
+    if (scRaw !== '' && Number(scRaw) !== Number(state.editingSub.score)) {
+      body.score = parseFloat(scRaw);
+    }
+    if (Object.keys(body).length) {
+      setLoading(true);
+      try {
+        await apiFetch(`/api/submissions/${state.editingSub.submission_id}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body),
+        });
+        showToast('Saqlandi');
+      } catch (e) {
+        showToast(e.message || 'Saqlashda xato');
+      } finally {
+        setLoading(false);
+      }
+    }
+    $('editModal').classList.remove('open');
+    await loadExamResults();
+  };
 
-  btnEdit.addEventListener('click', () => {
-    editName.value = currentStudentName;
-    editScore.value = fmtNum(currentScore);
-    editWrap.style.display = 'flex';
-  });
+  $('btnDeleteSub').onclick = async () => {
+    if (!state.editingSub) return;
+    setLoading(true);
+    try {
+      await apiFetch(`/api/submissions/${state.editingSub.submission_id}`, { method: 'DELETE' });
+      $('editModal').classList.remove('open');
+      showToast('O\'chirildi');
+      await loadExamResults();
+    } catch (e) {
+      showToast(e.message || 'O\'chirishda xato');
+    } finally {
+      setLoading(false);
+    }
+  };
 
-  btnEditCancel.addEventListener('click', () => { editWrap.style.display = 'none'; });
-  btnEditSave.addEventListener('click', savePatch);
+  $('btnCloseEdit').onclick = () => $('editModal').classList.remove('open');
 
-  startCamera();
+  // Groups & Exams Tab
+  async function loadGroupsAndExams() {
+    try {
+      const [gResp, eResp] = await Promise.all([
+        apiFetch('/api/webapp/groups'),
+        apiFetch('/api/webapp/exams'),
+      ]);
+      const gJson = await gResp.json();
+      const eJson = await eResp.json();
+      state.groups = gJson.groups || [];
+      state.exams = eJson.exams || [];
+      renderExamSelector();
+
+      $('groupsList').innerHTML = state.groups.length
+        ? state.groups.map(g => `
+            <div class="card">
+              <div style="display:flex; justify-content:space-between; align-items:center;">
+                <strong>${esc(g.name)}</strong>
+                <span class="result-badge">${esc(g.category)}</span>
+              </div>
+              <div class="result-meta">👤 ${g.student_count} ta o'quvchi · 📋 ${g.exam_count} ta imtihon${g.schedule_note ? ' · 🗓 ' + esc(g.schedule_note) : ''}</div>
+            </div>`).join('')
+        : '<div class="card" style="color:var(--muted);">Hali guruhlar yo\'q.</div>';
+
+      $('examsList').innerHTML = state.exams.length
+        ? state.exams.map(ex => `
+            <div class="card">
+              <div style="display:flex; justify-content:space-between; align-items:center;">
+                <strong>${esc(ex.title)}</strong>
+                <span class="result-badge">${ex.is_rasch ? 'Rash' : '100%'}</span>
+              </div>
+              <div class="result-meta">👥 ${esc(ex.group_name || '—')} · 📄 ${ex.submission_count} ta ish</div>
+              <div class="btn-row">
+                <button class="btn btn-secondary" data-open-scan="${ex.id}" type="button">📷 Skaner</button>
+                <button class="btn btn-primary" data-open-res="${ex.id}" type="button">📊 Natijalar</button>
+              </div>
+            </div>`).join('')
+        : '<div class="card" style="color:var(--muted);">Hali imtihonlar yo\'q.</div>';
+
+      $('examsList').querySelectorAll('[data-open-scan]').forEach(b => {
+        b.onclick = () => {
+          state.activeExamId = Number(b.dataset.openScan);
+          renderExamSelector();
+          switchTab('tab-scan');
+        };
+      });
+      $('examsList').querySelectorAll('[data-open-res]').forEach(b => {
+        b.onclick = () => {
+          state.activeExamId = Number(b.dataset.openRes);
+          renderExamSelector();
+          switchTab('tab-results');
+        };
+      });
+    } catch (e) {
+      showToast(e.message || 'Yuklashda xato');
+    }
+  }
+
+  $('btnNewGroup').onclick = () => $('groupModal').classList.add('open');
+  $('btnCancelGrp').onclick = () => $('groupModal').classList.remove('open');
+  $('btnSaveGrp').onclick = async () => {
+    const name = $('grpName').value.trim();
+    if (!name) { showToast('Guruh nomini kiriting'); return; }
+    const roster = $('grpRoster').value.split(/[\r\n]+/).map(x => x.trim()).filter(Boolean);
+    setLoading(true);
+    try {
+      await apiFetch('/api/webapp/groups', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name,
+          category: $('grpCat').value,
+          schedule_note: $('grpSched').value.trim() || null,
+          roster,
+        }),
+      });
+      $('groupModal').classList.remove('open');
+      $('grpName').value = '';
+      $('grpSched').value = '';
+      $('grpRoster').value = '';
+      showToast('Guruh yaratildi');
+      await loadGroupsAndExams();
+    } catch (e) {
+      showToast(e.message || 'Xatolik');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  // Init
+  async function bootstrap() {
+    try {
+      await apiFetch('/api/webapp/me');
+      const eResp = await apiFetch('/api/webapp/exams');
+      const eJson = await eResp.json();
+      state.exams = eJson.exams || [];
+      renderExamSelector();
+      if (urlParams.get('tab') === 'results') {
+        switchTab('tab-results');
+      } else if (urlParams.get('tab') === 'groups') {
+        switchTab('tab-groups');
+      }
+      startCamera();
+    } catch (e) {
+      console.error(e);
+    }
+  }
+  bootstrap();
   window.addEventListener('pagehide', () => {
-    if (stream) stream.getTracks().forEach(t => t.stop());
+    stopCameraStream();
   });
 })();
 </script>

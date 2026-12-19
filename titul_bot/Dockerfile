@@ -24,7 +24,8 @@ WORKDIR /app
 # Install Python dependencies first (for better layer caching)
 COPY requirements.txt /app/requirements.txt
 RUN pip install --no-cache-dir --upgrade pip && \
-    pip install --no-cache-dir -r requirements.txt
+    pip install --no-cache-dir -r requirements.txt && \
+    pip install --no-cache-dir greenlet>=3.0.0
 
 # Copy application code
 COPY . /app
