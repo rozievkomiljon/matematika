@@ -20,3 +20,4 @@ python-multipart>=0.0.9
 uvicorn[standard]>=0.30.0
 pypdfium2>=4.30.0
 matplotlib>=3.8.0
+greenlet>=3.0.0
