@@ -140,6 +140,17 @@ async def _existing_table_columns(
     return {str(row[0]) for row in rows}
 
 
+# Indexes that must also exist on legacy DBs upgraded via ALTER TABLE.
+SCHEMA_INDEX_MIGRATIONS: tuple[tuple[str, str, str], ...] = (
+    ("exams", "ix_exams_group_id", "CREATE INDEX IF NOT EXISTS ix_exams_group_id ON exams (group_id)"),
+    (
+        "students",
+        "ix_students_telegram_user_id",
+        "CREATE INDEX IF NOT EXISTS ix_students_telegram_user_id ON students (telegram_user_id)",
+    ),
+)
+
+
 async def ensure_schema_columns(
     conn: AsyncConnection,
 ) -> list[tuple[str, str]]:
@@ -169,6 +180,13 @@ async def ensure_schema_columns(
         await conn.execute(text(stmt))
         existing.add(column)
         added.append((table, column))
+
+    # Ensure matching indexes exist on legacy tables that received columns via ALTER TABLE.
+    for table, _index_name, create_index_sql in SCHEMA_INDEX_MIGRATIONS:
+        if table not in col_cache:
+            col_cache[table] = await _existing_table_columns(conn, table)
+        if col_cache[table] is not None:
+            await conn.execute(text(create_index_sql))
 
     return added
 

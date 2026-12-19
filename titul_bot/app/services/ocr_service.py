@@ -206,6 +206,37 @@ def _safe_float(value: Any, default: float = 0.0) -> float:
         return default
 
 
+_UNKNOWN_NAME_PLACEHOLDERS: frozenset[str] = frozenset(
+    {
+        "",
+        "null",
+        "none",
+        "n/a",
+        "na",
+        "-",
+        "—",
+        "–",
+        "?",
+        "unknown",
+        "nomalum",
+        "noma'lum",
+        "noma’lum",
+        "nomaʻlum",
+    }
+)
+
+
+def normalize_ocr_student_name(raw_name: Any, fallback: str = "Noma'lum") -> str:
+    """Clean OCR-extracted student names, mapping blank/placeholder tokens to ``fallback``."""
+    text = re.sub(r"\s+", " ", str(raw_name or "")).strip()
+    if not text or text.lower() in _UNKNOWN_NAME_PLACEHOLDERS:
+        return fallback
+    compact = re.sub(r"['’‘ʻʼ`´ˈ\s]+", "", text.lower())
+    if compact in ("nomalum", "unknown", "null", "none", "na"):
+        return fallback
+    return text
+
+
 
 # ---------------------------------------------------------------------------
 # Helpers for full-sheet OCR & grader input conversion
@@ -685,36 +716,26 @@ class OpenAICompatibleVisionOCR:
 
         # Fallback retry if student_name is empty (e.g., unusual top desk margin)
         if not str(header_res.get("student_name") or "").strip() and image_bgr is not None:
-            ih, iw = image_bgr.shape[:2]
-            wider = image_bgr[0 : max(1, int(ih * 0.46)), 0:iw]
-            if wider.size > 0:
-                if wider.shape[1] > 1600:
-                    sc = 1600.0 / float(wider.shape[1])
-                    wider = cv2.resize(
-                        wider,
-                        (1600, max(1, int(round(wider.shape[0] * sc)))),
-                        interpolation=cv2.INTER_AREA,
-                    )
-                ok_w, buf_w = cv2.imencode(
-                    ".jpg", wider, [int(cv2.IMWRITE_JPEG_QUALITY), 92]
+            from app.services.omr_engine import crop_external_header_variant
+
+            wider_bytes = crop_external_header_variant(image_bgr, top_ratio=0.46)
+            if wider_bytes:
+                wider_b64 = base64.b64encode(wider_bytes).decode("ascii")
+                retry_res = await self._vision_json(
+                    wider_b64,
+                    header_prompt,
+                    dict(header_res),
+                    mime_type="image/jpeg",
+                    max_tokens=256,
                 )
-                if ok_w:
-                    wider_b64 = base64.b64encode(buf_w.tobytes()).decode("ascii")
-                    retry_res = await self._vision_json(
-                        wider_b64,
-                        header_prompt,
-                        dict(header_res),
-                        mime_type="image/jpeg",
-                        max_tokens=256,
-                    )
-                    if str(retry_res.get("student_name") or "").strip():
-                        header_res["student_name"] = retry_res["student_name"]
-                        header_res["name_confidence"] = retry_res.get("name_confidence", 0.8)
-                    if not parse_variant_label(header_res.get("variant")) and parse_variant_label(
-                        retry_res.get("variant")
-                    ):
-                        header_res["variant"] = retry_res["variant"]
-                        header_res["variant_confidence"] = retry_res.get("variant_confidence", 0.8)
+                if str(retry_res.get("student_name") or "").strip():
+                    header_res["student_name"] = retry_res["student_name"]
+                    header_res["name_confidence"] = retry_res.get("name_confidence", 0.8)
+                if not parse_variant_label(header_res.get("variant")) and parse_variant_label(
+                    retry_res.get("variant")
+                ):
+                    header_res["variant"] = retry_res["variant"]
+                    header_res["variant_confidence"] = retry_res.get("variant_confidence", 0.8)
 
         # --- Pass 2: Closed MCQ Left + Right high-res halves ----------------
         mcq_res: dict[str, Any] = {}
@@ -989,12 +1010,12 @@ class OpenAICompatibleVisionOCR:
             crops_bgr = batch.get("crops_bgr") or [None] * len(crops_b64)
             labels = batch["labels"]
 
-            for c_bgr, lbl in zip(crops_bgr, labels):
+            for c_bgr, lbl in zip(crops_bgr, labels, strict=False):
                 if c_bgr is not None:
                     inked_crops_by_label[lbl] = c_bgr
 
             # Skip crops with no ink; never ask Vision about empty boxes.
-            valid_crops = [(c, lbl) for c, lbl in zip(crops_b64, labels) if c]
+            valid_crops = [(c, lbl) for c, lbl in zip(crops_b64, labels, strict=False) if c]
             if not valid_crops:
                 for label in labels:
                     all_answers[label] = {

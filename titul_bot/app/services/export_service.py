@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import html
 import io
+import math
 import os
 import zipfile
 from pathlib import Path
@@ -70,18 +71,25 @@ def _clean_num(val: float) -> int | float:
 def _sanitize_excel_value(val: Any) -> Any:
     """Sanitize a value for safe Excel cell insertion to prevent formula injection.
 
-    Prepends a single quote to strings starting with ``=``, ``+``, ``-``, ``@``
-    or strings that look like Excel formulas/functions. Also handles ``None``.
+    Prepends a single quote to strings starting with ``=``, ``+``, ``-``, ``@``,
+    tab/newline control chars, or leading whitespace followed by any formula
+    trigger. Converts non-finite floats (``NaN``/``Inf``) to ``""``.
     """
     if val is None:
         return ""
-    if isinstance(val, (int, float)):
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, float):
+        return val if math.isfinite(val) else ""
+    if isinstance(val, int):
         return val
     s = str(val)
     if not s:
         return s
-    # Formula injection prefixes: = + - @ and also tab/space then =
-    if s[0] in ("=", "+", "-", "@") or s.lstrip().startswith("="):
+    stripped = s.lstrip()
+    if s[0] in ("=", "+", "-", "@", "\t", "\r", "\n") or (
+        stripped and stripped[0] in ("=", "+", "-", "@")
+    ):
         return "'" + s
     return s
 
@@ -425,7 +433,6 @@ def render_analytics_png(
 
         # ---- Top panel: Score distribution histogram -----------------------
         ax_hist.set_facecolor("#FFFFFF")
-        bins = [0, 20, 40, 60, 80, 100]
         bin_labels = ["0-20%", "21-40%", "41-60%", "61-80%", "81-100%"]
         x_idx = np.arange(len(bin_labels))
 
@@ -567,7 +574,7 @@ def render_analytics_png(
                 color="#1E293B",
             )
             if len(q_labels) <= 20:
-                for b, acc in zip(bars_q, q_accs):
+                for b, acc in zip(bars_q, q_accs, strict=False):
                     ax_bar.text(
                         b.get_x() + b.get_width() / 2.0,
                         min(103.0, acc + 2.0),
@@ -622,7 +629,7 @@ def format_regrade_summary(
 ) -> str:
     """Summary shown after a one-tap bulk re-grade."""
     title = html.escape(exam.title)
-    lines = [f"🔄 <b>Qayta hisoblash yakunlandi</b>", f"📋 {title}"]
+    lines = ["🔄 <b>Qayta hisoblash yakunlandi</b>", f"📋 {title}"]
     if not submissions:
         lines.append("")
         lines.append("Skanerlangan varaq topilmadi.")
@@ -805,7 +812,8 @@ def export_exam_excel(
         _style_header_cell(ws.cell(row=1, column=col))
 
     for rank_idx, (orig_idx, sub) in enumerate(ordered, start=1):
-        name = _sanitize_excel_value(sub.student_name or "Noma'lum")
+        raw_name = sub.student_name or "Noma'lum"
+        name = _sanitize_excel_value(raw_name)
         score = float(sub.score or 0)
         total = float(sub.total or 0)
         pct = float(sub.percentage or 0)
@@ -815,12 +823,13 @@ def export_exam_excel(
         if isinstance(sub.answers_json, dict):
             w = sub.answers_json.get("wrong", [])
             if isinstance(w, list):
-                wrong_list = [_sanitize_excel_value(str(x)) for x in w]
+                wrong_list = [str(x) for x in w]
 
         raw_var = str(getattr(sub, "variant", "1") or "1").strip()
         variant_label = _sanitize_excel_value(raw_var if raw_var.upper().startswith("V") else f"V{raw_var}")
 
-        delta_val = _lookup_progress_delta(name, progress_deltas) if has_deltas else None
+        # Match against raw student name BEFORE Excel formula-injection sanitization
+        delta_val = _lookup_progress_delta(raw_name, progress_deltas) if has_deltas else None
         if delta_val is None:
             delta_label = "—"
         elif round(delta_val, 1) == 0.0:
@@ -922,6 +931,9 @@ def export_exam_excel(
                 cell.fill = SUMMARY_FILL
                 cell.border = _THIN_BORDER
                 cell.alignment = Alignment(horizontal="center")
+                cell.number_format = (
+                    "0.0" if (use_rasch and col in (6, 9, 12, 13, 14)) else "0.00"
+                )
             ws.cell(row=row_idx, column=1).fill = SUMMARY_FILL
 
         if use_rasch and rasch is not None and rasch.get("is_small_cohort"):
@@ -971,10 +983,10 @@ def export_exam_excel(
             tier = str(q_info["tier"])
             ws2.append(
                 [
-                    str(q),
+                    _sanitize_excel_value(str(q)),
                     acc_pct,
                     round(float(q_info["beta"]), 2),
-                    tier,
+                    _sanitize_excel_value(tier),
                     int(q_info.get("correct_count", 0)),
                     err_pct,
                     wrong_text,
@@ -1014,7 +1026,7 @@ def export_exam_excel(
             err_pct = round(float(item.get("error_rate", 100.0 - acc_pct)), 1)
             ws2.append(
                 [
-                    str(q),
+                    _sanitize_excel_value(str(q)),
                     acc_pct,
                     int(item.get("correct_count", 0)),
                     err_pct,

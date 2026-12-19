@@ -18,8 +18,10 @@ import logging
 import os
 import re
 import tempfile
+import threading
 import time
 import urllib.parse
+from collections import deque
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
@@ -45,7 +47,6 @@ from app.db.repository import (
     get_exams_by_teacher,
     get_group,
     get_submission,
-    get_submission_for_teacher,
     get_submissions_by_exam,
     get_teacher,
     get_teachers,
@@ -69,7 +70,11 @@ from app.services.omr_engine import (
     read_image,
     SheetDetectionError,
 )
-from app.services.ocr_service import get_ocr_provider, full_sheet_to_grader_inputs
+from app.services.ocr_service import (
+    full_sheet_to_grader_inputs,
+    get_ocr_provider,
+    normalize_ocr_student_name,
+)
 from app.services.math_grader import grade_submission
 from app.services.rasch_service import (
     compute_class_statistics,
@@ -126,15 +131,156 @@ app.add_middleware(
 # Request size limit: 20 MB for multipart uploads (scans, PDFs)
 MAX_UPLOAD_SIZE = 20 * 1024 * 1024
 
+
+class _SlidingWindowRateLimiter:
+    """Lightweight in-memory sliding-window rate limiter with bounded memory.
+
+    Stale buckets are pruned periodically so memory stays flat on the 700 MB VPS.
+    """
+
+    def __init__(self, max_keys: int = 2048) -> None:
+        self._lock = threading.Lock()
+        self._buckets: dict[str, deque[float]] = {}
+        self._max_keys = max_keys
+        self._ops = 0
+
+    def _prune(self, now: float, max_window: float) -> None:
+        cutoff = now - max_window
+        stale_keys = [
+            key for key, dq in self._buckets.items() if not dq or dq[-1] < cutoff
+        ]
+        for key in stale_keys:
+            self._buckets.pop(key, None)
+        if len(self._buckets) > self._max_keys:
+            # Drop oldest-active buckets if somehow flooded with unique keys.
+            ordered = sorted(
+                self._buckets.items(), key=lambda kv: kv[1][-1] if kv[1] else 0.0
+            )
+            for key, _ in ordered[: len(self._buckets) - self._max_keys]:
+                self._buckets.pop(key, None)
+
+    def check(self, key: str, limit: int, window_seconds: float = 60.0) -> tuple[bool, int]:
+        """Return ``(allowed, retry_after_seconds)``."""
+        if limit <= 0:
+            return True, 0
+        now = time.monotonic()
+        cutoff = now - window_seconds
+        with self._lock:
+            self._ops += 1
+            if self._ops % 256 == 0 or len(self._buckets) > self._max_keys:
+                self._prune(now, max(window_seconds, 60.0))
+            dq = self._buckets.setdefault(key, deque())
+            while dq and dq[0] <= cutoff:
+                dq.popleft()
+            if len(dq) >= limit:
+                retry_after = max(1, int(window_seconds - (now - dq[0])) + 1)
+                return False, retry_after
+            dq.append(now)
+            return True, 0
+
+    def reset(self) -> None:
+        with self._lock:
+            self._buckets.clear()
+            self._ops = 0
+
+
+_rate_limiter = _SlidingWindowRateLimiter()
+
+
+def _rate_limit_key(request: Request, actor: dict[str, Any] | None, scope: str) -> str:
+    if actor is not None and actor.get("teacher_id") is not None:
+        return f"{scope}:teacher:{actor['teacher_id']}"
+    forwarded = (request.headers.get("x-forwarded-for") or "").split(",")[0].strip()
+    client_ip = forwarded or (request.client.host if request.client else "unknown")
+    return f"{scope}:ip:{client_ip}"
+
+
+def _enforce_rate_limit(
+    request: Request,
+    actor: dict[str, Any] | None,
+    scope: str,
+    limit: int,
+    window_seconds: float = 60.0,
+) -> None:
+    key = _rate_limit_key(request, actor, scope)
+    allowed, retry_after = _rate_limiter.check(key, limit=limit, window_seconds=window_seconds)
+    if not allowed:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Juda ko'p so'rov yuborildi. Iltimos, biroz kuting va qayta urinib ko'ring.",
+            headers={"Retry-After": str(retry_after)},
+        )
+
+
+async def _read_upload_bounded(upload: UploadFile, max_bytes: int) -> bytes:
+    """Read an uploaded file in chunks and reject payloads exceeding ``max_bytes``."""
+    chunks: list[bytes] = []
+    total = 0
+    chunk_size = 512 * 1024
+    while True:
+        chunk = await upload.read(chunk_size)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            chunks.clear()
+            raise HTTPException(
+                status_code=status.HTTP_413_CONTENT_TOO_LARGE
+                if hasattr(status, "HTTP_413_CONTENT_TOO_LARGE")
+                else 413,
+                detail=f"Request too large. Maximum {max_bytes // (1024*1024)} MB allowed.",
+            )
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _decode_image_safe(raw_bytes: bytes) -> np.ndarray:
+    """Decode image bytes safely with a pixel-count guard against decompression bombs."""
+    nparr: np.ndarray | None = None
+    image_bgr: np.ndarray | None = None
+    try:
+        nparr = np.frombuffer(raw_bytes, np.uint8)
+        if nparr.size == 0:
+            raise HTTPException(status_code=400, detail="Could not decode image")
+        image_bgr = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
+    except HTTPException:
+        raise
+    except (cv2.error, ValueError, TypeError) as exc:
+        raise HTTPException(status_code=400, detail="Could not decode image") from exc
+    finally:
+        nparr = None
+
+    if image_bgr is None or image_bgr.size == 0:
+        raise HTTPException(status_code=400, detail="Could not decode image")
+
+    h, w = image_bgr.shape[:2]
+    max_pixels = int(getattr(settings, "MAX_IMAGE_PIXELS", 25_000_000))
+    if h * w > max_pixels:
+        image_bgr = None
+        raise HTTPException(
+            status_code=413,
+            detail="Image resolution too large. Please upload a standard photo.",
+        )
+    return image_bgr
+
+
 @app.middleware("http")
 async def limit_upload_size(request: Request, call_next):
     if request.method in ("POST", "PATCH", "PUT"):
         content_length = request.headers.get("content-length")
-        if content_length and int(content_length) > MAX_UPLOAD_SIZE:
-            return JSONResponse(
-                status_code=413,
-                content={"detail": f"Request too large. Maximum {MAX_UPLOAD_SIZE // (1024*1024)} MB allowed."},
-            )
+        if content_length:
+            try:
+                parsed_len = int(content_length)
+            except ValueError:
+                return JSONResponse(
+                    status_code=400,
+                    content={"detail": "Invalid Content-Length header."},
+                )
+            if parsed_len > MAX_UPLOAD_SIZE:
+                return JSONResponse(
+                    status_code=413,
+                    content={"detail": f"Request too large. Maximum {MAX_UPLOAD_SIZE // (1024*1024)} MB allowed."},
+                )
     return await call_next(request)
 
 WEBAPP_DIR = Path(__file__).resolve().parent.parent / "webapp"
@@ -168,17 +314,18 @@ def _validate_init_data(init_data: str, bot_token: str, max_age_seconds: int = 8
 
     # Validate auth_date freshness (prevent replay attacks with stale initData)
     auth_date_str = parsed.get("auth_date")
-    if auth_date_str is not None:
-        try:
-            auth_date = int(auth_date_str)
-            now = int(time.time())
-            if auth_date > now + 300:  # allow 5 min clock skew forward
-                raise ValueError("initData auth_date in future")
-            if now - auth_date > max_age_seconds:
-                raise ValueError(f"initData expired (auth_date older than {max_age_seconds}s)")
-        except ValueError:
-            if "expired" not in str(ValueError):
-                raise ValueError("initData auth_date invalid")
+    if auth_date_str is None or not str(auth_date_str).strip():
+        raise ValueError("initData auth_date missing")
+    try:
+        auth_date = int(auth_date_str)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("initData auth_date invalid") from exc
+
+    now = int(time.time())
+    if auth_date > now + 300:  # allow 5 min clock skew forward
+        raise ValueError("initData auth_date in future")
+    if now - auth_date > max_age_seconds:
+        raise ValueError(f"initData expired (auth_date older than {max_age_seconds}s)")
 
     # Data-check-string: sorted key=value pairs joined by newline
     data_check_string = "\n".join(f"{k}={parsed[k]}" for k in sorted(parsed))
@@ -262,7 +409,7 @@ async def _resolve_webapp_actor(
         except ValueError as exc:
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED, detail=str(exc)
-            )
+            ) from exc
         return await _authorize_webapp_teacher(parsed)
 
     if not settings.DEV_MODE:
@@ -588,6 +735,7 @@ async def api_webapp_exam_results(request: Request, exam_id: int) -> JSONRespons
 @app.get("/api/webapp/exams/{exam_id}/export.xlsx")
 async def api_webapp_export_xlsx(request: Request, exam_id: int) -> Response:
     actor = await _resolve_webapp_actor(request)
+    _enforce_rate_limit(request, actor, "export", settings.RATE_LIMIT_EXPORT_PER_MIN)
     tid = int(actor["teacher_id"]) if actor is not None else None
     async with async_session_factory() as session:
         exam = await get_exam(session, exam_id=exam_id)
@@ -627,6 +775,7 @@ async def api_webapp_export_xlsx(request: Request, exam_id: int) -> Response:
 @app.post("/api/webapp/exams/{exam_id}/send-excel")
 async def api_webapp_send_excel_to_bot(request: Request, exam_id: int) -> JSONResponse:
     actor = await _resolve_webapp_actor(request)
+    _enforce_rate_limit(request, actor, "export", settings.RATE_LIMIT_EXPORT_PER_MIN)
     tid = int(actor["teacher_id"]) if actor is not None else None
     async with async_session_factory() as session:
         exam = await get_exam(session, exam_id=exam_id)
@@ -688,13 +837,14 @@ async def api_scan(
     actor = await _resolve_webapp_actor(
         request, init_data_override=telegram_init_data
     )
+    _enforce_rate_limit(request, actor, "scan", settings.RATE_LIMIT_SCAN_PER_MIN)
     actor_teacher_id = int(actor["teacher_id"]) if actor is not None else None
 
     # --- Read exam ---------------------------------------------------------
     try:
         exam_id_int = int(exam_id)
-    except ValueError:
-        raise HTTPException(status_code=400, detail="exam_id must be an integer")
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="exam_id must be an integer") from exc
 
     async with async_session_factory() as session:
         exam = await get_exam(session, exam_id=exam_id_int)
@@ -719,230 +869,261 @@ async def api_scan(
         group.roster_json if group else None
     )
 
-    if not exam:
-        raise HTTPException(status_code=404, detail="Exam not found")
-
-    # --- Read image --------------------------------------------------------
-    contents = await file.read()
-    try:
-        nparr = np.frombuffer(contents, np.uint8)
-        image_bgr = await asyncio.to_thread(cv2.imdecode, nparr, cv2.IMREAD_COLOR)
-    except (cv2.error, ValueError, TypeError) as exc:
-        raise HTTPException(status_code=400, detail="Could not decode image") from exc
-    if image_bgr is None or image_bgr.size == 0:
-        raise HTTPException(status_code=400, detail="Could not decode image")
-
-    # --- OMR pipeline (ArUco or external non-ArUco fallback) ---------------
-    provider = get_ocr_provider()
-    detected_variant = "1"
-    variant_undetected = False
-    answer_key = get_exam_answer_key(exam, "1")
-    template_map: dict[str, Any] = {}
+    # --- Read & decode image (bounded size, explicit buffer cleanup) -------
+    contents: bytes | None = None
+    image_bgr: np.ndarray | None = None
+    warped: np.ndarray | None = None
+    name_png: bytes | None = None
+    open_grid_png: bytes | None = None
+    warped_bytes: bytes | None = None
+    hdr_crop: bytes | None = None
+    saved_path = ""
+    telegram_sent = False
 
     try:
-        warped = await asyncio.to_thread(warp_sheet, image_bgr)
-        aruco_ok = True
-    except SheetDetectionError:
-        aruco_ok = False
+        contents = await _read_upload_bounded(file, MAX_UPLOAD_SIZE)
+        image_bgr = await asyncio.to_thread(_decode_image_safe, contents)
+        # Drop raw compressed upload bytes before heavy warp/OCR buffers allocate.
+        if settings.OCR_MODE != "mock":
+            contents = None
+
+        # --- OMR pipeline (ArUco or external non-ArUco fallback) -----------
+        provider = get_ocr_provider()
+        detected_variant = "1"
+        variant_undetected = False
+        answer_key = get_exam_answer_key(exam, "1")
+        template_map: dict[str, Any] = {}
+
         try:
-            warped = await asyncio.to_thread(warp_document_fallback, image_bgr)
+            warped = await asyncio.to_thread(warp_sheet, image_bgr)
+            aruco_ok = True
+        except SheetDetectionError:
+            aruco_ok = False
+            try:
+                warped = await asyncio.to_thread(warp_document_fallback, image_bgr)
+            except (SheetDetectionError, cv2.error) as exc:
+                raise HTTPException(
+                    status_code=422,
+                    detail="Sheet could not be detected. Please retake a clear, well-lit photo.",
+                ) from exc
+        finally:
+            # Original full-res BGR photo is no longer needed once warped.
+            image_bgr = None
+
+        try:
+            if aruco_ok:
+                if not exam.template_map_json:
+                    raise HTTPException(
+                        status_code=400,
+                        detail="Exam has no template_map. Generate the PDF first.",
+                    )
+                qr = await asyncio.to_thread(decode_qr, warped)
+                parsed_qr_v = parse_variant_label(qr.get("variant") if qr else None)
+                if parsed_qr_v and exam.has_variant(parsed_qr_v):
+                    detected_variant = parsed_qr_v
+                elif exam.has_multiple_variants:
+                    detected_variant = "1"
+                    variant_undetected = True
+                answer_key = get_exam_answer_key(exam, detected_variant)
+                template_map = exam.template_map_json
+                closed_result = await asyncio.to_thread(
+                    classify_closed_questions, warped, template_map
+                )
+                # Route only borderline (uncertain) MCQ rows to Vision OCR.
+                uncertain_questions = [
+                    q
+                    for q, ans in closed_result.get("answers", {}).items()
+                    if ans.get("state") == "uncertain"
+                ]
+                if uncertain_questions and hasattr(provider, "_vision_json_multi"):
+                    crops = await asyncio.to_thread(
+                        crop_uncertain_rows, warped, template_map, uncertain_questions
+                    )
+                    if crops:
+                        try:
+                            uncertain_ocr = await provider._vision_json_multi(
+                                images_b64=[c["image_b64"] for c in crops],
+                                prompt=(
+                                    "Each image shows one row of answer bubbles from a math "
+                                    "exam sheet (options A-D or A-F). Identify the single "
+                                    "clearly marked bubble. Return ONLY strict JSON: "
+                                    '{"answers": {"<question>": {"selected": '
+                                    '"A"|"B"|"C"|"D"|"E"|"F"|null, "confidence": 0.0-1.0}}}. '
+                                    "Images in order correspond to questions: "
+                                    f"{[c['question'] for c in crops]}. "
+                                    "Use null when no bubble is clearly marked."
+                                ),
+                                fallback={"answers": {}},
+                                max_tokens=2048,
+                            )
+                            for q, ocr_ans in (uncertain_ocr.get("answers", {}) or {}).items():
+                                qs = str(q)
+                                entry = closed_result.get("answers", {}).get(qs)
+                                if entry is None or not isinstance(ocr_ans, dict):
+                                    continue
+                                selected = ocr_ans.get("selected")
+                                try:
+                                    confidence = float(ocr_ans.get("confidence", 0.0) or 0.0)
+                                except (TypeError, ValueError):
+                                    confidence = 0.0
+                                if selected and confidence > 0.7:
+                                    entry["selected"] = str(selected).strip().upper()
+                                    entry["state"] = "filled"
+                                    entry["confidence"] = confidence
+                                    closed_result["anomalies"] = [
+                                        a
+                                        for a in closed_result.get("anomalies", [])
+                                        if str(a.get("question")) != qs
+                                    ]
+                        except Exception as exc:  # noqa: BLE001
+                            logger.warning("Uncertain MCQ OCR fallback failed: %s", exc)
+
+                name_png, open_grid_png, non_blank_labels, blank_labels = await asyncio.to_thread(
+                    crop_handwriting_regions, warped, template_map, return_details=True
+                )
+
+                supports_batched = (
+                    hasattr(provider, "extract_open_answers_batched")
+                    and open_grid_png is not None
+                )
+                ocr_result = await provider.extract_name_and_open_answers(
+                    name_png,
+                    None if supports_batched else open_grid_png,
+                    [] if supports_batched else non_blank_labels,
+                )
+                if supports_batched:
+                    try:
+                        batched = await provider.extract_open_answers_batched(
+                            open_grid_png, non_blank_labels, max_batch_size=4
+                        )
+                        ocr_result.setdefault("open_answers", {}).update(
+                            batched.get("open_answers", {})
+                        )
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning(
+                            "Batched region OCR failed, falling back to grid OCR: %s", exc
+                        )
+                        grid_result = await provider.extract_name_and_open_answers(
+                            name_png, open_grid_png, non_blank_labels
+                        )
+                        ocr_result["open_answers"] = grid_result.get("open_answers", {})
+                open_answers_map = ocr_result.setdefault("open_answers", {})
+                for lbl in blank_labels:
+                    open_answers_map.setdefault(
+                        lbl, {"value": "", "confidence": 0.0, "status": "blank"}
+                    )
+            else:
+                ok, buf = await asyncio.to_thread(
+                    cv2.imencode, ".jpg", warped, [int(cv2.IMWRITE_JPEG_QUALITY), 90]
+                )
+                warped_bytes = buf.tobytes() if ok else (contents or b"")
+                buf = None
+                contents = None
+                import inspect
+
+                closed_k = list((answer_key.get("closed") or {}).keys()) if isinstance(answer_key, dict) else []
+                open_k = list((answer_key.get("open") or {}).keys()) if isinstance(answer_key, dict) else []
+                sig = inspect.signature(provider.extract_full_sheet)
+                if "closed_questions" in sig.parameters and "open_questions" in sig.parameters:
+                    full_result = await provider.extract_full_sheet(
+                        warped_bytes,
+                        exam.sections_json or [],
+                        answer_key,
+                        closed_questions=closed_k,
+                        open_questions=open_k,
+                    )
+                else:
+                    full_result = await provider.extract_full_sheet(
+                        warped_bytes, exam.sections_json or [], answer_key
+                    )
+                warped_bytes = None
+                parsed_ocr_v = parse_variant_label(
+                    full_result.get("variant") if isinstance(full_result, dict) else None
+                )
+                if parsed_ocr_v is None and exam.has_multiple_variants and hasattr(
+                    provider, "extract_header_variant"
+                ):
+                    hdr_crop = await asyncio.to_thread(
+                        crop_external_header_variant, warped, top_ratio=0.45
+                    )
+                    if hdr_crop:
+                        try:
+                            parsed_ocr_v = await provider.extract_header_variant(hdr_crop)
+                        except Exception:  # noqa: BLE001
+                            pass
+                        finally:
+                            hdr_crop = None
+                closed_result, ocr_result = full_sheet_to_grader_inputs(full_result)
+                if exam.has_multiple_variants:
+                    xcheck = cross_check_variant_scores(
+                        closed_result,
+                        exam.get_variants_map(),
+                        open_result=ocr_result,
+                        detected_variant=parsed_ocr_v,
+                        detected_source="full_ocr" if parsed_ocr_v else "none",
+                        detection_confidence=float(
+                            (full_result or {}).get("variant_confidence", 0.85) or 0.85
+                        )
+                        if parsed_ocr_v
+                        else 0.0,
+                    )
+                    detected_variant = xcheck["selected_variant"]
+                    variant_undetected = bool(xcheck["variant_undetected"])
+                elif parsed_ocr_v and exam.has_variant(parsed_ocr_v):
+                    detected_variant = parsed_ocr_v
+                answer_key = get_exam_answer_key(exam, detected_variant)
+        except RuntimeError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
         except (SheetDetectionError, cv2.error) as exc:
             raise HTTPException(
                 status_code=422,
-                detail="Sheet could not be detected. Please retake a clear, well-lit photo.",
+                detail="Sheet could not be read. Please retake a clear, well-lit photo.",
             ) from exc
+        finally:
+            name_png = None
+            open_grid_png = None
+            warped_bytes = None
+            hdr_crop = None
+            contents = None
 
-    try:
-        if aruco_ok:
-            if not exam.template_map_json:
-                raise HTTPException(
-                    status_code=400,
-                    detail="Exam has no template_map. Generate the PDF first.",
-                )
-            qr = await asyncio.to_thread(decode_qr, warped)
-            parsed_qr_v = parse_variant_label(qr.get("variant") if qr else None)
-            if parsed_qr_v and exam.has_variant(parsed_qr_v):
-                detected_variant = parsed_qr_v
-            elif exam.has_multiple_variants:
-                detected_variant = "1"
-                variant_undetected = True
-            answer_key = get_exam_answer_key(exam, detected_variant)
-            template_map = exam.template_map_json
-            closed_result = await asyncio.to_thread(
-                classify_closed_questions, warped, template_map
-            )
-            # Route only borderline (uncertain) MCQ rows to Vision OCR.
-            uncertain_questions = [
-                q
-                for q, ans in closed_result.get("answers", {}).items()
-                if ans.get("state") == "uncertain"
-            ]
-            if uncertain_questions and hasattr(provider, "_vision_json_multi"):
-                crops = await asyncio.to_thread(
-                    crop_uncertain_rows, warped, template_map, uncertain_questions
-                )
-                if crops:
-                    try:
-                        uncertain_ocr = await provider._vision_json_multi(
-                            images_b64=[c["image_b64"] for c in crops],
-                            prompt=(
-                                "Each image shows one row of answer bubbles from a math "
-                                "exam sheet (options A-D or A-F). Identify the single "
-                                "clearly marked bubble. Return ONLY strict JSON: "
-                                '{"answers": {"<question>": {"selected": '
-                                '"A"|"B"|"C"|"D"|"E"|"F"|null, "confidence": 0.0-1.0}}}. '
-                                "Images in order correspond to questions: "
-                                f"{[c['question'] for c in crops]}. "
-                                "Use null when no bubble is clearly marked."
-                            ),
-                            fallback={"answers": {}},
-                            max_tokens=2048,
-                        )
-                        for q, ocr_ans in (uncertain_ocr.get("answers", {}) or {}).items():
-                            qs = str(q)
-                            entry = closed_result.get("answers", {}).get(qs)
-                            if entry is None or not isinstance(ocr_ans, dict):
-                                continue
-                            selected = ocr_ans.get("selected")
-                            try:
-                                confidence = float(ocr_ans.get("confidence", 0.0) or 0.0)
-                            except (TypeError, ValueError):
-                                confidence = 0.0
-                            if selected and confidence > 0.7:
-                                entry["selected"] = str(selected).strip().upper()
-                                entry["state"] = "filled"
-                                entry["confidence"] = confidence
-                                closed_result["anomalies"] = [
-                                    a
-                                    for a in closed_result.get("anomalies", [])
-                                    if str(a.get("question")) != qs
-                                ]
-                    except Exception as exc:  # noqa: BLE001
-                        logger.warning("Uncertain MCQ OCR fallback failed: %s", exc)
+        raw_ocr_name = normalize_ocr_student_name(ocr_result.get("student_name"))
+        student_name = match_student_name(raw_ocr_name, effective_roster)
 
-            name_png, open_grid_png, non_blank_labels, blank_labels = await asyncio.to_thread(
-                crop_handwriting_regions, warped, template_map, return_details=True
-            )
+        grading_result = grade_submission(closed_result, ocr_result, answer_key)
+        score = float(grading_result["score"])
+        total = float(grading_result["total"])
+        pct = float(grading_result["percentage"])
 
-            supports_batched = (
-                hasattr(provider, "extract_open_answers_batched")
-                and open_grid_png is not None
-            )
-            ocr_result = await provider.extract_name_and_open_answers(
-                name_png,
-                None if supports_batched else open_grid_png,
-                [] if supports_batched else non_blank_labels,
-            )
-            if supports_batched:
-                try:
-                    batched = await provider.extract_open_answers_batched(
-                        open_grid_png, non_blank_labels, max_batch_size=4
-                    )
-                    ocr_result.setdefault("open_answers", {}).update(
-                        batched.get("open_answers", {})
-                    )
-                except Exception as exc:  # noqa: BLE001
-                    logger.warning(
-                        "Batched region OCR failed, falling back to grid OCR: %s", exc
-                    )
-                    grid_result = await provider.extract_name_and_open_answers(
-                        name_png, open_grid_png, non_blank_labels
-                    )
-                    ocr_result["open_answers"] = grid_result.get("open_answers", {})
-            open_answers_map = ocr_result.setdefault("open_answers", {})
-            for lbl in blank_labels:
-                open_answers_map.setdefault(
-                    lbl, {"value": "", "confidence": 0.0, "status": "blank"}
-                )
-        else:
-            ok, buf = await asyncio.to_thread(
-                cv2.imencode, ".jpg", warped, [int(cv2.IMWRITE_JPEG_QUALITY), 90]
-            )
-            warped_bytes = buf.tobytes() if ok else contents
-            import inspect
-
-            closed_k = list((answer_key.get("closed") or {}).keys()) if isinstance(answer_key, dict) else []
-            open_k = list((answer_key.get("open") or {}).keys()) if isinstance(answer_key, dict) else []
-            sig = inspect.signature(provider.extract_full_sheet)
-            if "closed_questions" in sig.parameters and "open_questions" in sig.parameters:
-                full_result = await provider.extract_full_sheet(
-                    warped_bytes,
-                    exam.sections_json or [],
-                    answer_key,
-                    closed_questions=closed_k,
-                    open_questions=open_k,
-                )
-            else:
-                full_result = await provider.extract_full_sheet(
-                    warped_bytes, exam.sections_json or [], answer_key
-                )
-            parsed_ocr_v = parse_variant_label(
-                full_result.get("variant") if isinstance(full_result, dict) else None
-            )
-            if parsed_ocr_v is None and exam.has_multiple_variants and hasattr(
-                provider, "extract_header_variant"
-            ):
-                hdr_crop = await asyncio.to_thread(
-                    crop_external_header_variant, warped, top_ratio=0.45
-                )
-                if hdr_crop:
-                    try:
-                        parsed_ocr_v = await provider.extract_header_variant(hdr_crop)
-                    except Exception:  # noqa: BLE001
-                        pass
-            closed_result, ocr_result = full_sheet_to_grader_inputs(full_result)
-            if exam.has_multiple_variants:
-                xcheck = cross_check_variant_scores(
-                    closed_result,
-                    exam.get_variants_map(),
-                    open_result=ocr_result,
-                    detected_variant=parsed_ocr_v,
-                    detected_source="full_ocr" if parsed_ocr_v else "none",
-                    detection_confidence=float(
-                        (full_result or {}).get("variant_confidence", 0.85) or 0.85
-                    )
-                    if parsed_ocr_v
-                    else 0.0,
-                )
-                detected_variant = xcheck["selected_variant"]
-                variant_undetected = bool(xcheck["variant_undetected"])
-            elif parsed_ocr_v and exam.has_variant(parsed_ocr_v):
-                detected_variant = parsed_ocr_v
-            answer_key = get_exam_answer_key(exam, detected_variant)
-    except RuntimeError as exc:
-        raise HTTPException(status_code=502, detail=str(exc))
-    except (SheetDetectionError, cv2.error) as exc:
-        raise HTTPException(
-            status_code=422,
-            detail="Sheet could not be read. Please retake a clear, well-lit photo.",
-        ) from exc
-
-    raw_ocr_name = ocr_result.get("student_name") or "Noma'lum"
-    student_name = match_student_name(raw_ocr_name, effective_roster)
-
-    grading_result = grade_submission(closed_result, ocr_result, answer_key)
-    score = float(grading_result["score"])
-    total = float(grading_result["total"])
-    pct = float(grading_result["percentage"])
-
-    # --- Save annotated file ----------------------------------------------
-    output_dir = "uploads/annotated"
-    os.makedirs(output_dir, exist_ok=True)
-    annotate_payload = {
-        **grading_result,
-        "answer_key": answer_key,
-        "variant": detected_variant,
-    }
-    is_external_sheet = not aruco_ok
-    saved_path, renamed_filename = await asyncio.to_thread(
-        annotate_and_save,
-        warped,
-        {} if is_external_sheet else template_map,
-        annotate_payload,
-        student_name,
-        output_dir,
-        is_external=is_external_sheet,
-    )
+        # --- Save annotated file ------------------------------------------
+        output_dir = "uploads/annotated"
+        os.makedirs(output_dir, exist_ok=True)
+        annotate_payload = {
+            **grading_result,
+            "answer_key": answer_key,
+            "variant": detected_variant,
+        }
+        is_external_sheet = not aruco_ok
+        saved_path, renamed_filename = await asyncio.to_thread(
+            annotate_and_save,
+            warped,
+            {} if is_external_sheet else template_map,
+            annotate_payload,
+            student_name,
+            output_dir,
+            is_external=is_external_sheet,
+        )
+    except Exception:
+        if saved_path:
+            safe_remove_file(saved_path)
+        raise
+    finally:
+        contents = None
+        image_bgr = None
+        warped = None
+        name_png = None
+        open_grid_png = None
+        warped_bytes = None
+        hdr_crop = None
 
     # --- Persist submission ------------------------------------------------
     per_question = grading_result.get("per_question", {})
@@ -992,6 +1173,7 @@ async def api_scan(
         and settings.TELEGRAM_BOT_TOKEN
         and not settings.TELEGRAM_BOT_TOKEN.startswith("123456")
     ):
+        bot = None
         try:
             from aiogram import Bot
             from aiogram.client.default import DefaultBotProperties
@@ -1002,11 +1184,10 @@ async def api_scan(
                 token=settings.TELEGRAM_BOT_TOKEN,
                 default=DefaultBotProperties(parse_mode=ParseMode.HTML),
             )
+            doc_bytes = await asyncio.to_thread(Path(saved_path).read_bytes)
             sent_msg = await bot.send_document(
                 chat_id=teacher_chat_id,
-                document=BufferedInputFile(
-                    Path(saved_path).read_bytes(), filename=renamed_filename
-                ),
+                document=BufferedInputFile(doc_bytes, filename=renamed_filename),
                 caption=(
                     f"📄 Yangi skan: {html.escape(student_name)}\n"
                     f"🎯 Ball: {score:g}/{total:g} ({pct}%)"
@@ -1014,15 +1195,22 @@ async def api_scan(
             )
             fid = extract_telegram_file_id(sent_msg)
             if fid:
+                telegram_sent = True
                 async with async_session_factory() as session:
                     await set_submission_telegram_file_id(
                         session, submission_id=submission_id, telegram_file_id=fid
                     )
                     await session.commit()
                 safe_remove_file(saved_path)
-            await bot.session.close()
         except Exception:  # noqa: BLE001 — Telegram push is best-effort
             pass
+        finally:
+            if bot is not None:
+                try:
+                    await bot.session.close()
+                except Exception:  # noqa: BLE001
+                    pass
+    _ = telegram_sent
 
     is_rasch = is_milliy_sertifikat_45(exam)
     return JSONResponse(
@@ -1053,6 +1241,7 @@ async def api_patch_submission(
 ) -> JSONResponse:
     """Update student_name, score, variant, or individual question answers."""
     actor = await _resolve_webapp_actor(request)
+    _enforce_rate_limit(request, actor, "mutation", settings.RATE_LIMIT_MUTATION_PER_MIN)
     tid = int(actor["teacher_id"]) if actor is not None else None
 
     async with async_session_factory() as session:
@@ -1119,30 +1308,35 @@ async def api_patch_submission(
     if annotated_image_path and os.path.exists(annotated_image_path):
         output_dir = os.path.dirname(annotated_image_path) or "uploads/annotated"
         os.makedirs(output_dir, exist_ok=True)
-        loaded = read_image(annotated_image_path)
-        if loaded is not None:
-            is_ext = bool(ans_json.get("is_external"))
-            saved_path, renamed_filename = annotate_and_save(
-                loaded,
-                {} if is_ext else (template_map or {}),
-                {
-                    "score": score,
-                    "total": total,
-                    "percentage": pct,
-                    "answers": {},
-                    "anomalies": anomalies,
-                    "variant": sub_variant,
-                },
-                student_name,
-                output_dir,
-                is_external=is_ext,
-            )
-            async with async_session_factory() as session:
-                db_sub = await get_submission(session, submission_id=sub_id)
-                if db_sub:
-                    db_sub.annotated_image_path = saved_path
-                    db_sub.renamed_filename = renamed_filename
-                    await session.commit()
+        loaded: np.ndarray | None = None
+        try:
+            loaded = await asyncio.to_thread(read_image, annotated_image_path)
+            if loaded is not None:
+                is_ext = bool(ans_json.get("is_external"))
+                saved_path, renamed_filename = await asyncio.to_thread(
+                    annotate_and_save,
+                    loaded,
+                    {} if is_ext else (template_map or {}),
+                    {
+                        "score": score,
+                        "total": total,
+                        "percentage": pct,
+                        "answers": {},
+                        "anomalies": anomalies,
+                        "variant": sub_variant,
+                    },
+                    student_name,
+                    output_dir,
+                    is_external=is_ext,
+                )
+                async with async_session_factory() as session:
+                    db_sub = await get_submission(session, submission_id=sub_id)
+                    if db_sub:
+                        db_sub.annotated_image_path = saved_path
+                        db_sub.renamed_filename = renamed_filename
+                        await session.commit()
+        finally:
+            loaded = None
 
     return JSONResponse(
         {
@@ -1166,6 +1360,7 @@ async def api_patch_submission(
 @app.delete("/api/submissions/{submission_id}")
 async def api_delete_submission(request: Request, submission_id: int) -> JSONResponse:
     actor = await _resolve_webapp_actor(request)
+    _enforce_rate_limit(request, actor, "mutation", settings.RATE_LIMIT_MUTATION_PER_MIN)
     tid = int(actor["teacher_id"]) if actor is not None else None
     async with async_session_factory() as session:
         sub = await get_submission(session, submission_id=submission_id)

@@ -52,6 +52,13 @@ class Settings(BaseSettings):
     # Safety-net cleanup of any orphan temp files older than N days (default 1 day)
     CLEANUP_MAX_AGE_DAYS: int = 1
 
+    # Abuse / OOM protection limits (tuned for 700 MB RAM VPS)
+    RATE_LIMIT_SCAN_PER_MIN: int = 12
+    RATE_LIMIT_MUTATION_PER_MIN: int = 60
+    RATE_LIMIT_EXPORT_PER_MIN: int = 15
+    PDF_MAX_PAGES: int = 100
+    MAX_IMAGE_PIXELS: int = 25_000_000
+
     # WebApp / Dev
     DEV_MODE: bool = False                      # bypass Telegram initData validation in dev (MUST be False in production)
     WEBAPP_URL: str = ""                        # public HTTPS URL for Mini App (e.g. https://titul.example.com)

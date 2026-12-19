@@ -69,10 +69,12 @@ def render_pdf_page_bgr(
             bgr = cv2.cvtColor(arr, cv2.COLOR_GRAY2BGR)
         elif arr.shape[2] == 4:
             # Default pypdfium2 to_numpy() layout is BGRA (rev_byteorder=False).
+            # Slicing BGRA and passing to ascontiguousarray already allocates a fresh array.
             bgr = np.ascontiguousarray(arr[:, :, :3])
+            return bgr if not np.shares_memory(bgr, arr) else bgr.copy()
         else:
             bgr = np.ascontiguousarray(arr)
-        return bgr.copy()
+            return bgr if not np.shares_memory(bgr, arr) else bgr.copy()
     finally:
         if bitmap is not None:
             try:

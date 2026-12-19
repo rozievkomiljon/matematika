@@ -35,7 +35,8 @@
       padding: 24px; text-align: center; flex-direction: column; gap: 12px;
     }
     .lock-icon { font-size: 48px; }
-    .lock-msg { font-size: 16px; color: var(--text); font-weight: 600; max-width: 320px; }
+    .lock-msg { font-size: 16px; color: var(--text); font-weight: 600; max-width: 320px; line-height: 1.45; }
+    .lock-actions { display: none; gap: 8px; margin-top: 8px; flex-wrap: wrap; justify-content: center; }
 
     /* Top bar */
     #topbar {
@@ -250,8 +251,12 @@
 </head>
 <body>
   <div id="lock-screen">
-    <div class="lock-icon">🔒</div>
+    <div class="lock-icon" id="lock-icon">🔒</div>
     <div class="lock-msg" id="lock-msg">Bu tizim yopiq. Foydalanish uchun admin ruxsati kerak.</div>
+    <div class="lock-actions" id="lock-actions">
+      <button id="btnReinitApp" class="btn btn-primary" type="button">🔄 Qayta yuklash</button>
+      <button id="btnCloseApp" class="btn btn-secondary" type="button" style="display:none;">✖️ Ilovani yopish</button>
+    </div>
   </div>
 
   <div id="topbar">
@@ -432,7 +437,8 @@
   if (tg.expand) tg.expand();
 
   const BASE = window.location.origin;
-  const INIT_DATA = tg.initData || '';
+  const getInitData = () => (window.Telegram && window.Telegram.WebApp && window.Telegram.WebApp.initData) || '';
+  const SESSION_EXPIRED_MSG = "Sessiya muddati tugadi. Ilovani yopib, botdan qayta oching";
   const urlParams = new URLSearchParams(window.location.search);
 
   let state = {
@@ -449,7 +455,40 @@
   };
 
   const $ = id => document.getElementById(id);
-  const authHeaders = (extra = {}) => ({ 'X-Telegram-Init-Data': INIT_DATA, ...extra });
+  const authHeaders = (extra = {}) => ({ 'X-Telegram-Init-Data': getInitData(), ...extra });
+
+  function stopCameraStream() {
+    if (state.stream) {
+      state.stream.getTracks().forEach(t => t.stop());
+      state.stream = null;
+    }
+  }
+
+  function showAuthScreen({ expired = false, message = '' } = {}) {
+    stopCameraStream();
+    document.querySelectorAll('.modal.open').forEach(m => m.classList.remove('open'));
+    $('lock-icon').textContent = expired ? '⏳' : '🔒';
+    $('lock-msg').textContent = expired
+      ? SESSION_EXPIRED_MSG
+      : (message || 'Bu tizim yopiq. Foydalanish uchun admin ruxsati kerak.');
+    $('lock-actions').style.display = expired ? 'flex' : 'none';
+    if ($('btnCloseApp')) {
+      $('btnCloseApp').style.display = (expired && tg.close) ? 'inline-flex' : 'none';
+    }
+    $('lock-screen').style.display = 'flex';
+  }
+
+  $('btnReinitApp').addEventListener('click', () => {
+    $('lock-screen').style.display = 'none';
+    if (getInitData()) {
+      bootstrap();
+    } else {
+      window.location.reload();
+    }
+  });
+  $('btnCloseApp').addEventListener('click', () => {
+    if (tg.close) tg.close();
+  });
 
   function showToast(msg) {
     const el = $('toast');
@@ -480,11 +519,14 @@
     const resp = await fetch(`${BASE}${path}`, { ...opts, headers });
     if (resp.status === 401 || resp.status === 403) {
       const err = await resp.json().catch(() => ({}));
+      const isExpired = resp.status === 401;
       if (!opts.ignoreLock) {
-        $('lock-msg').textContent = err.detail || '🔒 Bu tizim yopiq. Foydalanish uchun admin ruxsati kerak.';
-        $('lock-screen').style.display = 'flex';
+        showAuthScreen({
+          expired: isExpired,
+          message: err.detail || '',
+        });
       }
-      throw new Error(err.detail || 'Ruxsat yo\'q');
+      throw new Error(isExpired ? SESSION_EXPIRED_MSG : (err.detail || 'Ruxsat yo\'q'));
     }
     if (!resp.ok) {
       const err = await resp.json().catch(() => ({ detail: resp.statusText }));
@@ -573,7 +615,7 @@
       const form = new FormData();
       form.append('file', blob, 'sheet.jpg');
       form.append('exam_id', String(state.activeExamId));
-      form.append('telegram_init_data', INIT_DATA);
+      form.append('telegram_init_data', getInitData());
       const resp = await apiFetch('/api/scan', { method: 'POST', body: form });
       const data = await resp.json();
 
@@ -1031,7 +1073,7 @@
   }
   bootstrap();
   window.addEventListener('pagehide', () => {
-    if (state.stream) state.stream.getTracks().forEach(t => t.stop());
+    stopCameraStream();
   });
 })();
 </script>

@@ -942,12 +942,21 @@ def explain_student_rasch(
     }
 
 
+def _safe_finite_float(val: Any, default: float = 0.0) -> float:
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return default
+    return num if math.isfinite(num) else default
+
+
 def _sub_question_correct_for_rasch(
     sub: Any,
     q: str,
     correct_ans: str,
     *,
     is_closed: bool,
+    total_items: int = 0,
 ) -> bool:
     """Resolve binary item correctness, supporting both full and wrong-list-only fixtures."""
     ans_json = getattr(sub, "answers_json", None) or {}
@@ -956,9 +965,11 @@ def _sub_question_correct_for_rasch(
         if has_buckets:
             return _is_question_correct(sub, q, correct_ans, is_closed=is_closed)
         wrong = {str(x) for x in (ans_json.get("wrong") or [])}
-        score = float(getattr(sub, "score", 0.0) or 0.0)
-        if score > 0 or wrong:
+        score = _safe_finite_float(getattr(sub, "score", 0.0), 0.0)
+        if score > 0:
             return q not in wrong
+        if wrong and total_items > 0 and len(wrong) >= total_items:
+            return False
     return False
 
 
@@ -1007,8 +1018,10 @@ def compute_rasch_1pl(
         raw_pairs: list[tuple[Any, float, float]] = []
         for idx, sub in enumerate(submissions):
             sub_key = sub.id if getattr(sub, "id", None) is not None else idx
-            sc = float(getattr(sub, "score", 0.0) or 0.0)
-            tot = float(getattr(sub, "total", 55.0) or 55.0)
+            sc = _safe_finite_float(getattr(sub, "score", 0.0), 0.0)
+            tot = _safe_finite_float(getattr(sub, "total", 55.0), 55.0)
+            if tot <= 0.0:
+                tot = 55.0
             eps = min(0.3, 0.25 * max(tot, 1.0))
             eff_sc = max(eps, min(tot - eps, sc))
             p = max(1e-4, min(1.0 - 1e-4, eff_sc / max(tot, 1.0)))
@@ -1072,7 +1085,9 @@ def compute_rasch_1pl(
                 is_closed=is_closed,
                 variants_split=variants_split,
             )
-            if _sub_question_correct_for_rasch(sub, q, expected, is_closed=is_closed):
+            if _sub_question_correct_for_rasch(
+                sub, q, expected, is_closed=is_closed, total_items=n_items
+            ):
                 X[i, j] = 1.0
 
     r_raw = X.sum(axis=1)

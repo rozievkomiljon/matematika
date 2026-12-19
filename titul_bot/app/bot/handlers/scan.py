@@ -99,6 +99,7 @@ from app.services.ocr_service import (
     _describe_expected_questions,
     full_sheet_to_grader_inputs,
     get_ocr_provider,
+    normalize_ocr_student_name,
 )
 from app.services.math_grader import grade_submission
 from app.services.pdf_service import (
@@ -131,17 +132,28 @@ _AI_TEMP_UNAVAILABLE_MSG = (
 
 
 def _decode_image_bytes_sync(image_bytes: bytes | None) -> np.ndarray | None:
-    """Decode JPEG/PNG bytes, returning ``None`` instead of raising ``cv2.error``."""
+    """Decode JPEG/PNG bytes, returning ``None`` on corrupt or oversize images."""
     if not image_bytes:
         return None
+    nparr: np.ndarray | None = None
     try:
         nparr = np.frombuffer(image_bytes, np.uint8)
         if nparr.size == 0:
             return None
-        return cv2.imdecode(nparr, cv2.IMREAD_COLOR)
+        img = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
+        if img is None or img.size == 0:
+            return None
+        max_pixels = int(getattr(settings, "MAX_IMAGE_PIXELS", 25_000_000))
+        h, w = img.shape[:2]
+        if h * w > max_pixels:
+            logger.warning("Rejected oversized image: %dx%d (%d px)", w, h, h * w)
+            return None
+        return img
     except (cv2.error, ValueError, TypeError) as exc:
         logger.warning("Image decode failed: %s", exc)
         return None
+    finally:
+        nparr = None
 
 
 def _warp_with_fallback_sync(
@@ -284,6 +296,7 @@ _MEDIA_GROUP_BUFFER: dict[str, list[Message]] = {}
 _MEDIA_GROUP_TIMERS: dict[str, Any] = {}
 _MEDIA_GROUP_EXAM_IDS: dict[str, int | None] = {}
 _MEDIA_GROUP_FLUSH_DELAY = 1.5  # seconds
+_MAX_ALBUM_SIZE = 10  # Telegram album hard limit; protects VPS RAM
 _ALBUM_CONCURRENCY = 3
 _BATCH_PACING_DELAY = 1.5  # polite inter-sheet delay for real Vision API bursts
 
@@ -604,330 +617,14 @@ async def _grade_image_bgr(
     answer_key = get_exam_answer_key(exam, "1")
     template_map: dict[str, Any] = {}
 
-    # 1. Try canonical ArUco warp first (auto-orienting 90/180/270 deg);
-    #    fall back to external/BMB document warp (with 180 deg orientation check).
-    warped, aruco_ok = await asyncio.to_thread(_warp_with_fallback_sync, image_bgr)
-
-    if aruco_ok:
-        # 2. Decode QR (fallback to exam_id)
-        qr = await asyncio.to_thread(decode_qr, warped)
-        if qr and qr.get("exam_id"):
-            detected_exam_id = int(qr["exam_id"])
-
-        # 3. Get template map + roster (enforce same teacher ownership)
-        async with async_session_factory() as session:
-            qr_exam = await get_exam(
-                session,
-                exam_id=detected_exam_id,
-                teacher_id=int(exam.teacher_id),
-            )
-            if not qr_exam:
-                if notify_errors_to is not None:
-                    await notify_errors_to.answer(
-                        "⛔ Bu titul varaq boshqa o'qituvchining imtihoniga tegishli."
-                    )
-                return None
-            exam = qr_exam
-            group = (
-                await get_group(session, group_id=exam.group_id)
-                if exam and exam.group_id
-                else None
-            )
-        if not exam or not exam.template_map_json:
-            if notify_errors_to is not None:
-                await notify_errors_to.answer(
-                    "❌ Bu imtihon uchun shablon (template_map) topilmadi. "
-                    "Iltimos, avval PDF generatsiya qiling."
-                )
-            return None
-        template_map = exam.template_map_json
-
-        # Lock 1: QR payload variant -> optional OMR variant bubbles
-        raw_variant = parse_variant_label(qr.get("variant")) if qr else None
-        if raw_variant is not None:
-            raw_variant_source = "qr"
-            raw_variant_confidence = 1.0
-        elif template_map.get("variant_bubbles"):
-            bubble_v = await asyncio.to_thread(
-                detect_variant_bubbles, warped, template_map
-            )
-            if bubble_v is not None:
-                raw_variant = bubble_v
-                raw_variant_source = "omr_bubble"
-                raw_variant_confidence = 0.92
-
-        # Lock 2: Tight crop-only header badge Vision OCR fallback
-        if (
-            raw_variant is None
-            and exam.has_multiple_variants
-            and (
-                hasattr(provider, "extract_header_variant_with_confidence")
-                or hasattr(provider, "extract_header_variant")
-            )
-        ):
-            header_crop = await asyncio.to_thread(crop_header_variant_box, warped)
-            if header_crop:
-                try:
-                    if hasattr(provider, "extract_header_variant_with_confidence"):
-                        raw_variant, raw_variant_confidence = (
-                            await provider.extract_header_variant_with_confidence(
-                                header_crop
-                            )
-                        )
-                    else:
-                        raw_variant = await provider.extract_header_variant(header_crop)
-                        raw_variant_confidence = 0.85 if raw_variant else 0.0
-                    if raw_variant is not None:
-                        raw_variant_source = "header_ocr"
-                except Exception as exc:  # noqa: BLE001
-                    logger.warning("Header variant crop OCR failed: %s", exc)
-
-        effective_roster = exam.roster_json or (group.roster_json if group else None)
-
-        # 4. Classify closed questions with row-relative OMR calibration
-        closed_result = await asyncio.to_thread(
-            classify_closed_questions, warped, template_map
-        )
-
-        # 5. Route ONLY uncertain / double_mark / multi rows (e.g. crossed-out X
-        #    vs intentionally filled bubble) to single-row Vision OCR
-        ambiguous_questions = [
-            q
-            for q, ans in closed_result.get("answers", {}).items()
-            if ans.get("state") in ("uncertain", "double_mark", "multi")
-        ]
-        if ambiguous_questions:
-            ambiguous_crops = await asyncio.to_thread(
-                crop_uncertain_rows, warped, template_map, ambiguous_questions
-            )
-            if ambiguous_crops and hasattr(provider, "_vision_json_multi"):
-                try:
-                    uncertain_ocr = await provider._vision_json_multi(
-                        images_b64=[c["image_b64"] for c in ambiguous_crops],
-                        prompt=(
-                            "Each image shows one row of answer bubbles from a math exam sheet "
-                            "(options A-D or A-F). Identify which single letter is intentionally "
-                            "filled. If one bubble is crossed out with an X and another is solidly "
-                            "filled, pick the intentionally filled bubble. If two bubbles are "
-                            "equally filled with no cross-out or none is marked, return null. "
-                            "Return ONLY strict JSON: "
-                            '{"answers": {"<question>": {"selected": "A"|"B"|"C"|"D"|"E"|"F"|null, '
-                            '"confidence": 0.0-1.0}}}. '
-                            "Images in order correspond to questions: "
-                            f"{[c['question'] for c in ambiguous_crops]}."
-                        ),
-                        fallback={"answers": {}},
-                        max_tokens=2048,
-                    )
-                    uncertain_answers = uncertain_ocr.get("answers", {})
-                    for q, ocr_ans in uncertain_answers.items():
-                        qs = str(q)
-                        if qs not in closed_result.get("answers", {}):
-                            continue
-                        selected = ocr_ans.get("selected") if isinstance(ocr_ans, dict) else None
-                        try:
-                            confidence = (
-                                float(ocr_ans.get("confidence", 0.0) or 0.0)
-                                if isinstance(ocr_ans, dict)
-                                else 0.0
-                            )
-                        except (TypeError, ValueError):
-                            confidence = 0.0
-                        if selected and confidence > 0.7:
-                            closed_result["answers"][qs]["selected"] = str(selected).strip().upper()
-                            closed_result["answers"][qs]["state"] = "filled"
-                            closed_result["answers"][qs]["confidence"] = confidence
-                            closed_result["anomalies"] = [
-                                a for a in closed_result.get("anomalies", [])
-                                if str(a.get("question")) != qs
-                            ]
-                except Exception as exc:
-                    logger.warning("Uncertain/multi bubble OCR failed: %s", exc)
-
-        # 6. Crop handwriting regions (ink pre-filter skips empty open boxes)
-        name_png, open_grid_png, non_blank_labels, blank_labels = await asyncio.to_thread(
-            crop_handwriting_regions, warped, template_map, return_details=True
-        )
-
-        supports_batched = (
-            hasattr(provider, "extract_open_answers_batched")
-            and open_grid_png is not None
-        )
-        try:
-            ocr_result = await provider.extract_name_and_open_answers(
-                name_png,
-                None if supports_batched else open_grid_png,
-                [] if supports_batched else non_blank_labels,
-            )
-            if supports_batched:
-                try:
-                    batched_result = await provider.extract_open_answers_batched(
-                        open_grid_png, non_blank_labels, max_batch_size=4
-                    )
-                    ocr_result.setdefault("open_answers", {}).update(
-                        batched_result.get("open_answers", {})
-                    )
-                except Exception as exc:
-                    logger.warning(
-                        "Batched region OCR failed, falling back to grid OCR: %s", exc
-                    )
-                    grid_result = await provider.extract_name_and_open_answers(
-                        name_png, open_grid_png, non_blank_labels
-                    )
-                    ocr_result["open_answers"] = grid_result.get(
-                        "open_answers", {}
-                    )
-        except RuntimeError as exc:
-            if notify_errors_to is not None:
-                await notify_errors_to.answer(f"❌ {html.escape(str(exc))}")
-            return None
-        open_answers_map = ocr_result.setdefault("open_answers", {})
-        for lbl in blank_labels:
-            open_answers_map.setdefault(
-                lbl, {"value": "", "confidence": 0.0, "status": "blank"}
-            )
-
-        # Lock 3: Cross-Variant Auto-Check & Auto-Mismatch Guard (closed + open)
-        if exam.has_multiple_variants:
-            xcheck = cross_check_variant_scores(
-                closed_result,
-                exam.get_variants_map(),
-                open_result=ocr_result,
-                detected_variant=raw_variant,
-                detected_source=raw_variant_source,
-                detection_confidence=raw_variant_confidence,
-            )
-            detected_variant = xcheck["selected_variant"]
-            variant_undetected = bool(xcheck["variant_undetected"])
-            variant_source = str(xcheck["variant_source"])
-            variant_warning = xcheck["mismatch_warning"]
-        else:
-            detected_variant, variant_undetected = _resolve_exam_variant(
-                exam, raw_variant
-            )
-            variant_source = raw_variant_source if raw_variant else "default"
-        answer_key = get_exam_answer_key(exam, detected_variant)
-    else:
-        # Non-ArUco external (BMB / Abiturient) sheet fallback pipeline
-        async with async_session_factory() as session:
-            group = (
-                await get_group(session, group_id=exam.group_id)
-                if exam.group_id
-                else None
-            )
-        effective_roster = exam.roster_json or (group.roster_json if group else None)
-        ok, buf = await asyncio.to_thread(
-            cv2.imencode, ".jpg", warped, [int(cv2.IMWRITE_JPEG_QUALITY), 90]
-        )
-        warped_bytes = buf.tobytes() if ok else (fallback_bytes or b"")
-        _, expected_closed_map, expected_open_labels = _describe_expected_questions(
-            exam.sections_json or [], answer_key
-        )
-        expected_closed_qs = list(expected_closed_map.keys())
-        try:
-            sig = inspect.signature(provider.extract_full_sheet)
-            if "closed_questions" in sig.parameters and "open_questions" in sig.parameters:
-                full_result = await provider.extract_full_sheet(
-                    warped_bytes,
-                    exam.sections_json or [],
-                    answer_key,
-                    closed_questions=expected_closed_qs,
-                    open_questions=expected_open_labels,
-                )
-            else:
-                full_result = await provider.extract_full_sheet(
-                    warped_bytes, exam.sections_json or [], answer_key
-                )
-        except RuntimeError as exc:
-            logger.warning("External BMB Vision OCR failed: %s", exc)
-            if notify_errors_to is not None:
-                await notify_errors_to.answer(_AI_TEMP_UNAVAILABLE_MSG)
-            return None
-
-        raw_variant = (
-            parse_variant_label(full_result.get("variant"))
-            if isinstance(full_result, dict)
-            else None
-        )
-        if raw_variant is not None:
-            raw_variant_source = "full_ocr"
-            raw_variant_confidence = float(
-                full_result.get("variant_confidence", 0.85) or 0.85
-            )
-        elif exam.has_multiple_variants and (
-            hasattr(provider, "extract_header_variant_with_confidence")
-            or hasattr(provider, "extract_header_variant")
-        ):
-            # Lock 2: cropped external header strip OCR (0..36% covers BMB layouts)
-            ext_header_crop = await asyncio.to_thread(
-                crop_external_header_variant, warped, top_ratio=0.45
-            )
-            if ext_header_crop:
-                try:
-                    if hasattr(provider, "extract_header_variant_with_confidence"):
-                        raw_variant, raw_variant_confidence = (
-                            await provider.extract_header_variant_with_confidence(
-                                ext_header_crop
-                            )
-                        )
-                    else:
-                        raw_variant = await provider.extract_header_variant(
-                            ext_header_crop
-                        )
-                        raw_variant_confidence = 0.85 if raw_variant else 0.0
-                    if raw_variant is not None:
-                        raw_variant_source = "header_ocr"
-                except Exception as exc:  # noqa: BLE001
-                    logger.warning("External header variant OCR failed: %s", exc)
-
-        closed_result, ocr_result = full_sheet_to_grader_inputs(full_result)
-
-        # Never silently save a fake 0/N Noma'lum submission when external OCR
-        # extracted zero answers (rate-limit / empty JSON / unreadable image).
-        extracted_closed = sum(
-            1
-            for a in (closed_result.get("answers") or {}).values()
-            if isinstance(a, dict) and a.get("selected") not in (None, "")
-        )
-        extracted_open = sum(
-            1
-            for a in (ocr_result.get("open_answers") or {}).values()
-            if isinstance(a, dict) and str(a.get("value") or "").strip() != ""
-        )
-        if (extracted_closed + extracted_open) == 0:
-            logger.warning(
-                "External OCR extracted 0 answers for exam %s; refusing to save fake 0/N submission",
-                detected_exam_id,
-            )
-            if notify_errors_to is not None:
-                await notify_errors_to.answer(_AI_TEMP_UNAVAILABLE_MSG)
-            return None
-
-        # Lock 3: Cross-Variant Auto-Check & Auto-Mismatch Guard (closed + open)
-        if exam.has_multiple_variants:
-            xcheck = cross_check_variant_scores(
-                closed_result,
-                exam.get_variants_map(),
-                open_result=ocr_result,
-                detected_variant=raw_variant,
-                detected_source=raw_variant_source,
-                detection_confidence=raw_variant_confidence,
-            )
-            detected_variant = xcheck["selected_variant"]
-            variant_undetected = bool(xcheck["variant_undetected"])
-            variant_source = str(xcheck["variant_source"])
-            variant_warning = xcheck["mismatch_warning"]
-        else:
-            detected_variant, variant_undetected = _resolve_exam_variant(
-                exam, raw_variant
-            )
-            variant_source = raw_variant_source if raw_variant else "default"
-        answer_key = get_exam_answer_key(exam, detected_variant)
-
-    raw_ocr_name = ocr_result.get("student_name") or "Noma'lum"
-    student_name = match_student_name(raw_ocr_name, effective_roster)
-
-    # Track temp files for cleanup on exception
+    warped: np.ndarray | None = None
+    name_png: bytes | None = None
+    open_grid_png: bytes | None = None
+    warped_bytes: bytes | None = None
+    header_crop: bytes | None = None
+    ext_header_crop: bytes | None = None
+    ambiguous_crops: list[dict] | None = None
+    output_dir = ""
     temp_files: list[str] = []
     raw_image_path = ""
     saved_path = ""
@@ -942,6 +639,343 @@ async def _grade_image_bgr(
     flagged_count = 0
 
     try:
+        # 1. Try canonical ArUco warp first (auto-orienting 90/180/270 deg);
+        #    fall back to external/BMB document warp (with 180 deg orientation check).
+        warped, aruco_ok = await asyncio.to_thread(_warp_with_fallback_sync, image_bgr)
+
+        if aruco_ok:
+            # 2. Decode QR (fallback to exam_id)
+            qr = await asyncio.to_thread(decode_qr, warped)
+            if qr and qr.get("exam_id"):
+                detected_exam_id = int(qr["exam_id"])
+
+            # 3. Get template map + roster (enforce same teacher ownership)
+            async with async_session_factory() as session:
+                qr_exam = await get_exam(
+                    session,
+                    exam_id=detected_exam_id,
+                    teacher_id=int(exam.teacher_id),
+                )
+                if not qr_exam:
+                    if notify_errors_to is not None:
+                        await notify_errors_to.answer(
+                            "⛔ Bu titul varaq boshqa o'qituvchining imtihoniga tegishli."
+                        )
+                    return None
+                exam = qr_exam
+                group = (
+                    await get_group(session, group_id=exam.group_id)
+                    if exam and exam.group_id
+                    else None
+                )
+            if not exam or not exam.template_map_json:
+                if notify_errors_to is not None:
+                    await notify_errors_to.answer(
+                        "❌ Bu imtihon uchun shablon (template_map) topilmadi. "
+                        "Iltimos, avval PDF generatsiya qiling."
+                    )
+                return None
+            template_map = exam.template_map_json
+
+            # Lock 1: QR payload variant -> optional OMR variant bubbles
+            raw_variant = parse_variant_label(qr.get("variant")) if qr else None
+            if raw_variant is not None:
+                raw_variant_source = "qr"
+                raw_variant_confidence = 1.0
+            elif template_map.get("variant_bubbles"):
+                bubble_v = await asyncio.to_thread(
+                    detect_variant_bubbles, warped, template_map
+                )
+                if bubble_v is not None:
+                    raw_variant = bubble_v
+                    raw_variant_source = "omr_bubble"
+                    raw_variant_confidence = 0.92
+
+            # Lock 2: Tight crop-only header badge Vision OCR fallback
+            if (
+                raw_variant is None
+                and exam.has_multiple_variants
+                and (
+                    hasattr(provider, "extract_header_variant_with_confidence")
+                    or hasattr(provider, "extract_header_variant")
+                )
+            ):
+                header_crop = await asyncio.to_thread(crop_header_variant_box, warped)
+                if header_crop:
+                    try:
+                        if hasattr(provider, "extract_header_variant_with_confidence"):
+                            raw_variant, raw_variant_confidence = (
+                                await provider.extract_header_variant_with_confidence(
+                                    header_crop
+                                )
+                            )
+                        else:
+                            raw_variant = await provider.extract_header_variant(
+                                header_crop
+                            )
+                            raw_variant_confidence = 0.85 if raw_variant else 0.0
+                        if raw_variant is not None:
+                            raw_variant_source = "header_ocr"
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning("Header variant crop OCR failed: %s", exc)
+                    finally:
+                        header_crop = None
+
+            effective_roster = exam.roster_json or (group.roster_json if group else None)
+
+            # 4. Classify closed questions with row-relative OMR calibration
+            closed_result = await asyncio.to_thread(
+                classify_closed_questions, warped, template_map
+            )
+
+            # 5. Route ONLY uncertain / double_mark / multi rows (e.g. crossed-out X
+            #    vs intentionally filled bubble) to single-row Vision OCR
+            ambiguous_questions = [
+                q
+                for q, ans in closed_result.get("answers", {}).items()
+                if ans.get("state") in ("uncertain", "double_mark", "multi")
+            ]
+            if ambiguous_questions:
+                ambiguous_crops = await asyncio.to_thread(
+                    crop_uncertain_rows, warped, template_map, ambiguous_questions
+                )
+                if ambiguous_crops and hasattr(provider, "_vision_json_multi"):
+                    try:
+                        uncertain_ocr = await provider._vision_json_multi(
+                            images_b64=[c["image_b64"] for c in ambiguous_crops],
+                            prompt=(
+                                "Each image shows one row of answer bubbles from a math exam sheet "
+                                "(options A-D or A-F). Identify which single letter is intentionally "
+                                "filled. If one bubble is crossed out with an X and another is solidly "
+                                "filled, pick the intentionally filled bubble. If two bubbles are "
+                                "equally filled with no cross-out or none is marked, return null. "
+                                "Return ONLY strict JSON: "
+                                '{"answers": {"<question>": {"selected": "A"|"B"|"C"|"D"|"E"|"F"|null, '
+                                '"confidence": 0.0-1.0}}}. '
+                                "Images in order correspond to questions: "
+                                f"{[c['question'] for c in ambiguous_crops]}."
+                            ),
+                            fallback={"answers": {}},
+                            max_tokens=2048,
+                        )
+                        uncertain_answers = uncertain_ocr.get("answers", {})
+                        for q, ocr_ans in uncertain_answers.items():
+                            qs = str(q)
+                            if qs not in closed_result.get("answers", {}):
+                                continue
+                            selected = ocr_ans.get("selected") if isinstance(ocr_ans, dict) else None
+                            try:
+                                confidence = (
+                                    float(ocr_ans.get("confidence", 0.0) or 0.0)
+                                    if isinstance(ocr_ans, dict)
+                                    else 0.0
+                                )
+                            except (TypeError, ValueError):
+                                confidence = 0.0
+                            if selected and confidence > 0.7:
+                                closed_result["answers"][qs]["selected"] = str(selected).strip().upper()
+                                closed_result["answers"][qs]["state"] = "filled"
+                                closed_result["answers"][qs]["confidence"] = confidence
+                                closed_result["anomalies"] = [
+                                    a for a in closed_result.get("anomalies", [])
+                                    if str(a.get("question")) != qs
+                                ]
+                    except Exception as exc:
+                        logger.warning("Uncertain/multi bubble OCR failed: %s", exc)
+                    finally:
+                        ambiguous_crops = None
+
+            # 6. Crop handwriting regions (ink pre-filter skips empty open boxes)
+            name_png, open_grid_png, non_blank_labels, blank_labels = await asyncio.to_thread(
+                crop_handwriting_regions, warped, template_map, return_details=True
+            )
+
+            supports_batched = (
+                hasattr(provider, "extract_open_answers_batched")
+                and open_grid_png is not None
+            )
+            try:
+                ocr_result = await provider.extract_name_and_open_answers(
+                    name_png,
+                    None if supports_batched else open_grid_png,
+                    [] if supports_batched else non_blank_labels,
+                )
+                if supports_batched:
+                    try:
+                        batched_result = await provider.extract_open_answers_batched(
+                            open_grid_png, non_blank_labels, max_batch_size=4
+                        )
+                        ocr_result.setdefault("open_answers", {}).update(
+                            batched_result.get("open_answers", {})
+                        )
+                    except Exception as exc:
+                        logger.warning(
+                            "Batched region OCR failed, falling back to grid OCR: %s", exc
+                        )
+                        grid_result = await provider.extract_name_and_open_answers(
+                            name_png, open_grid_png, non_blank_labels
+                        )
+                        ocr_result["open_answers"] = grid_result.get(
+                            "open_answers", {}
+                        )
+            except RuntimeError as exc:
+                if notify_errors_to is not None:
+                    await notify_errors_to.answer(f"❌ {html.escape(str(exc))}")
+                return None
+            finally:
+                name_png = None
+                open_grid_png = None
+            open_answers_map = ocr_result.setdefault("open_answers", {})
+            for lbl in blank_labels:
+                open_answers_map.setdefault(
+                    lbl, {"value": "", "confidence": 0.0, "status": "blank"}
+                )
+
+            # Lock 3: Cross-Variant Auto-Check & Auto-Mismatch Guard (closed + open)
+            if exam.has_multiple_variants:
+                xcheck = cross_check_variant_scores(
+                    closed_result,
+                    exam.get_variants_map(),
+                    open_result=ocr_result,
+                    detected_variant=raw_variant,
+                    detected_source=raw_variant_source,
+                    detection_confidence=raw_variant_confidence,
+                )
+                detected_variant = xcheck["selected_variant"]
+                variant_undetected = bool(xcheck["variant_undetected"])
+                variant_source = str(xcheck["variant_source"])
+                variant_warning = xcheck["mismatch_warning"]
+            else:
+                detected_variant, variant_undetected = _resolve_exam_variant(
+                    exam, raw_variant
+                )
+                variant_source = raw_variant_source if raw_variant else "default"
+            answer_key = get_exam_answer_key(exam, detected_variant)
+        else:
+            # Non-ArUco external (BMB / Abiturient) sheet fallback pipeline
+            async with async_session_factory() as session:
+                group = (
+                    await get_group(session, group_id=exam.group_id)
+                    if exam.group_id
+                    else None
+                )
+            effective_roster = exam.roster_json or (group.roster_json if group else None)
+            ok, buf = await asyncio.to_thread(
+                cv2.imencode, ".jpg", warped, [int(cv2.IMWRITE_JPEG_QUALITY), 90]
+            )
+            warped_bytes = buf.tobytes() if ok else (fallback_bytes or b"")
+            buf = None
+            _, expected_closed_map, expected_open_labels = _describe_expected_questions(
+                exam.sections_json or [], answer_key
+            )
+            expected_closed_qs = list(expected_closed_map.keys())
+            try:
+                sig = inspect.signature(provider.extract_full_sheet)
+                if "closed_questions" in sig.parameters and "open_questions" in sig.parameters:
+                    full_result = await provider.extract_full_sheet(
+                        warped_bytes,
+                        exam.sections_json or [],
+                        answer_key,
+                        closed_questions=expected_closed_qs,
+                        open_questions=expected_open_labels,
+                    )
+                else:
+                    full_result = await provider.extract_full_sheet(
+                        warped_bytes, exam.sections_json or [], answer_key
+                    )
+            except RuntimeError as exc:
+                logger.warning("External BMB Vision OCR failed: %s", exc)
+                if notify_errors_to is not None:
+                    await notify_errors_to.answer(_AI_TEMP_UNAVAILABLE_MSG)
+                return None
+            finally:
+                warped_bytes = None
+
+            raw_variant = (
+                parse_variant_label(full_result.get("variant"))
+                if isinstance(full_result, dict)
+                else None
+            )
+            if raw_variant is not None:
+                raw_variant_source = "full_ocr"
+                raw_variant_confidence = float(
+                    full_result.get("variant_confidence", 0.85) or 0.85
+                )
+            elif exam.has_multiple_variants and (
+                hasattr(provider, "extract_header_variant_with_confidence")
+                or hasattr(provider, "extract_header_variant")
+            ):
+                # Lock 2: cropped external header strip OCR (enhanced, 0..45%)
+                ext_header_crop = await asyncio.to_thread(
+                    crop_external_header_variant, warped, top_ratio=0.45
+                )
+                if ext_header_crop:
+                    try:
+                        if hasattr(provider, "extract_header_variant_with_confidence"):
+                            raw_variant, raw_variant_confidence = (
+                                await provider.extract_header_variant_with_confidence(
+                                    ext_header_crop
+                                )
+                            )
+                        else:
+                            raw_variant = await provider.extract_header_variant(
+                                ext_header_crop
+                            )
+                            raw_variant_confidence = 0.85 if raw_variant else 0.0
+                        if raw_variant is not None:
+                            raw_variant_source = "header_ocr"
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning("External header variant OCR failed: %s", exc)
+                    finally:
+                        ext_header_crop = None
+
+            closed_result, ocr_result = full_sheet_to_grader_inputs(full_result)
+
+            # Never silently save a fake 0/N Noma'lum submission when external OCR
+            # extracted zero answers (rate-limit / empty JSON / unreadable image).
+            extracted_closed = sum(
+                1
+                for a in (closed_result.get("answers") or {}).values()
+                if isinstance(a, dict) and a.get("selected") not in (None, "")
+            )
+            extracted_open = sum(
+                1
+                for a in (ocr_result.get("open_answers") or {}).values()
+                if isinstance(a, dict) and str(a.get("value") or "").strip() != ""
+            )
+            if (extracted_closed + extracted_open) == 0:
+                logger.warning(
+                    "External OCR extracted 0 answers for exam %s; refusing to save fake 0/N submission",
+                    detected_exam_id,
+                )
+                if notify_errors_to is not None:
+                    await notify_errors_to.answer(_AI_TEMP_UNAVAILABLE_MSG)
+                return None
+
+            # Lock 3: Cross-Variant Auto-Check & Auto-Mismatch Guard (closed + open)
+            if exam.has_multiple_variants:
+                xcheck = cross_check_variant_scores(
+                    closed_result,
+                    exam.get_variants_map(),
+                    open_result=ocr_result,
+                    detected_variant=raw_variant,
+                    detected_source=raw_variant_source,
+                    detection_confidence=raw_variant_confidence,
+                )
+                detected_variant = xcheck["selected_variant"]
+                variant_undetected = bool(xcheck["variant_undetected"])
+                variant_source = str(xcheck["variant_source"])
+                variant_warning = xcheck["mismatch_warning"]
+            else:
+                detected_variant, variant_undetected = _resolve_exam_variant(
+                    exam, raw_variant
+                )
+                variant_source = raw_variant_source if raw_variant else "default"
+            answer_key = get_exam_answer_key(exam, detected_variant)
+
+        raw_ocr_name = normalize_ocr_student_name(ocr_result.get("student_name"))
+        student_name = match_student_name(raw_ocr_name, effective_roster)
+
         # 7. Grade
         grading_result = grade_submission(closed_result, ocr_result, answer_key)
 
@@ -965,6 +999,7 @@ async def _grade_image_bgr(
         )
         if saved_path:
             temp_files.append(saved_path)
+        warped = None
 
         # 9. Save submission to DB
         per_question = grading_result.get("per_question", {})
@@ -1075,12 +1110,23 @@ async def _grade_image_bgr(
             # Batch PDF mode: drop duplicate raw copy immediately so uploads/raw stays empty
             safe_remove_file(raw_image_path)
             temp_files.clear()
-
     except Exception:
-        # Clean up any temp files on exception
         for f in temp_files:
             safe_remove_file(f)
+        if output_dir and os.path.isdir(output_dir):
+            try:
+                os.rmdir(output_dir)
+            except OSError:
+                pass
         raise
+    finally:
+        warped = None
+        name_png = None
+        open_grid_png = None
+        warped_bytes = None
+        header_crop = None
+        ext_header_crop = None
+        ambiguous_crops = None
 
     return {
         "submission_id": submission_id,
@@ -1131,18 +1177,23 @@ async def _process_single_photo_impl(
         return None
 
     # Decode to OpenCV image (blurry/dark/corrupt bytes -> friendly hint)
-    image_bgr = await asyncio.to_thread(_decode_image_bytes_sync, image_bytes)
-    if image_bgr is None:
-        await _safe_answer(message, _SHEET_PHOTO_HINT_MSG)
-        return None
+    image_bgr: np.ndarray | None = None
+    try:
+        image_bgr = await asyncio.to_thread(_decode_image_bytes_sync, image_bytes)
+        if image_bgr is None:
+            await _safe_answer(message, _SHEET_PHOTO_HINT_MSG)
+            return None
 
-    return await _grade_image_bgr(
-        image_bgr,
-        exam,
-        send_document_to=message,
-        notify_errors_to=message,
-        fallback_bytes=image_bytes,
-    )
+        return await _grade_image_bgr(
+            image_bgr,
+            exam,
+            send_document_to=message,
+            notify_errors_to=message,
+            fallback_bytes=image_bytes,
+        )
+    finally:
+        image_bgr = None
+        image_bytes = None
 
 
 async def _process_single_photo(
@@ -1310,7 +1361,10 @@ async def handle_photo(message: Message, state: FSMContext, bot: Any = None) -> 
                     _flush_media_group(uid, mgid, bot)
                 ),
             )
-        _MEDIA_GROUP_BUFFER[key].append(message)
+        if len(_MEDIA_GROUP_BUFFER[key]) < _MAX_ALBUM_SIZE:
+            _MEDIA_GROUP_BUFFER[key].append(message)
+        else:
+            logger.warning("Album %s exceeded max size %d; dropping extra photo", key, _MAX_ALBUM_SIZE)
     else:
         # _process_single_photo already converts pipeline failures into a
         # friendly message; this guard keeps polling alive on anything else.
@@ -1372,7 +1426,17 @@ async def _process_pdf_document(
     total_pages = len(doc)
     if total_pages <= 0:
         await asyncio.to_thread(doc.close)
+        pdf_bytes = None
         await message.answer("⚠️ PDF faylda sahifalar topilmadi.")
+        return
+    max_pages = int(getattr(settings, "PDF_MAX_PAGES", 100))
+    if total_pages > max_pages:
+        await asyncio.to_thread(doc.close)
+        pdf_bytes = None
+        await message.answer(
+            f"⚠️ PDF sahifalar soni ({total_pages}) maksimal limitdan ({max_pages}) oshib ketdi. "
+            "Iltimos, faylni kichikroq qismlarga bo'lib yuboring."
+        )
         return
 
     status_chat: int | None = None
@@ -1464,6 +1528,7 @@ async def _process_pdf_document(
             await asyncio.to_thread(doc.close)
         except Exception:  # noqa: BLE001
             pass
+        pdf_bytes = None
 
     final_exam_id = (
         int(results[0]["exam_id"]) if results and results[0].get("exam_id") else int(exam_id)

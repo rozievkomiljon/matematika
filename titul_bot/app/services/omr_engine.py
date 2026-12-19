@@ -97,7 +97,7 @@ def _detect_markers_opencv(gray: np.ndarray) -> dict[int, dict]:
     corners, ids, _ = detector.detectMarkers(gray)
     if ids is None:
         return found
-    for marker_id, corner in zip(ids.flatten(), corners):
+    for marker_id, corner in zip(ids.flatten(), corners, strict=False):
         pts = corner.reshape(4, 2).astype(np.float32)
         sides = [
             float(np.linalg.norm(pts[i] - pts[(i + 1) % 4]))
@@ -192,13 +192,8 @@ def _template_match_marker(gray: np.ndarray, marker_id: int) -> tuple[float, flo
 def _order_square_points(pts: np.ndarray) -> np.ndarray:
     """Order 4 square corners as TL, TR, BR, BL."""
     pts = pts.reshape(4, 2).astype(np.float32)
-    center = pts.mean(axis=0)
-    # angle from center; sort to get TL,TR,BR,BL (starting TL, clockwise)
-    angles = np.arctan2(pts[:, 1] - center[1], pts[:, 0] - center[0])
-    # top side has negative y angle, bottom positive; left negative x, right positive
     ordered = np.zeros((4, 2), dtype=np.float32)
-    # TL: top-left (angle in [-pi, -pi/2] roughly), TR: [-pi/2, 0], BR: [0, pi/2], BL: [pi/2, pi] or [-pi, -pi/2]
-    # Simpler: sort by (y, x): top two then bottom two; within pair sort by x.
+    # Sort by (y, x): top two then bottom two; within pair sort by x.
     s = pts[np.lexsort((pts[:, 0], pts[:, 1]))]
     top = s[:2][np.argsort(s[:2, 0])]      # left->right
     bot = s[2:][np.argsort(s[2:, 0])]      # left->right
@@ -478,17 +473,17 @@ def warp_document_fallback(image_bgr: np.ndarray) -> np.ndarray:
     # Distinguish a photographed paper-on-desk from a clean full-bleed scan.
     bh_m = max(4, int(h * 0.03))
     bw_m = max(4, int(w * 0.03))
-    border_px = np.concatenate(
-        [
-            gray[:bh_m, :].ravel(),
-            gray[-bh_m:, :].ravel(),
-            gray[:, :bw_m].ravel(),
-            gray[:, -bw_m:].ravel(),
-        ]
-    )
+    edge_medians = [
+        float(np.median(gray[:bh_m, :])),
+        float(np.median(gray[-bh_m:, :])),
+        float(np.median(gray[:, :bw_m])),
+        float(np.median(gray[:, -bw_m:])),
+    ]
+    border_med = min(edge_medians) if edge_medians else 255.0
     center_px = gray[int(h * 0.25) : int(h * 0.75), int(w * 0.25) : int(w * 0.75)]
-    border_med = float(np.median(border_px)) if border_px.size else 255.0
     center_med = float(np.median(center_px)) if center_px.size else 255.0
+    # Require EVERY outer edge (not just overall median) to be paper-bright so a
+    # single dark desk strip along the top edge still triggers paper quad detection.
     is_clean_full_scan = border_med > 220.0 and (center_med - border_med) < 15.0
 
     best_quad: np.ndarray | None = None
@@ -696,7 +691,11 @@ def decode_qr(warped_bgr: np.ndarray) -> dict | None:
     for region in regions:
         variants = [region]
         try:
-            variants.append(cv2.resize(region, None, fx=2.5, fy=2.5, interpolation=cv2.INTER_CUBIC))
+            # Cap upscale factor on full A4 fallback to prevent ~6.25x memory spikes.
+            scale = 2.5 if max(region.shape[:2]) <= 1000 else 1.5
+            variants.append(
+                cv2.resize(region, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
+            )
             _, bin_ = cv2.threshold(region, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
             variants.append(bin_)
         except cv2.error:
@@ -1306,13 +1305,53 @@ def crop_header_variant_box(warped_bgr: np.ndarray) -> bytes | None:
     return buf.tobytes() if ok else None
 
 
+def _enhance_header_for_ocr(crop_bgr: np.ndarray) -> np.ndarray:
+    """Trim dark outer table margins and apply fast LAB CLAHE for crisp name OCR.
+
+    Lightweight (<5 ms on CPU): keeps at least 55% of width/height so printed
+    headers and handwritten names are never clipped even on dark scans.
+    """
+    if crop_bgr is None or crop_bgr.size == 0:
+        return crop_bgr
+    h, w = crop_bgr.shape[:2]
+    if h < 40 or w < 40:
+        return crop_bgr
+
+    gray = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2GRAY)
+    inner = gray[int(h * 0.15) : int(h * 0.85), int(w * 0.15) : int(w * 0.85)]
+    paper_med = float(np.median(inner)) if inner.size else 200.0
+
+    # Trim dark desk/table border bands when paper is noticeably brighter than border.
+    dark_thr = paper_med - 40.0
+    if paper_med >= 130.0 and dark_thr > 40.0:
+        col_bright = np.percentile(gray, 70, axis=0) >= dark_thr
+        row_bright = np.percentile(gray, 70, axis=1) >= dark_thr
+        xs = np.flatnonzero(col_bright)
+        ys = np.flatnonzero(row_bright)
+        x1, x2 = (int(xs[0]), int(xs[-1]) + 1) if xs.size else (0, w)
+        y1, y2 = (int(ys[0]), int(ys[-1]) + 1) if ys.size else (0, h)
+        # Only crop when trimmed area still retains the majority of the header strip.
+        if (x2 - x1) >= int(w * 0.55) and (y2 - y1) >= int(h * 0.55):
+            crop_bgr = crop_bgr[y1:y2, x1:x2]
+
+    # Gentle local contrast enhancement helps faint pencil/pen names on shadowed paper.
+    if float(gray.std()) >= 3.0 and float(gray.min()) < float(gray.max()):
+        lab = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2LAB)
+        l_chan, a_chan, b_chan = cv2.split(lab)
+        clahe = cv2.createCLAHE(clipLimit=1.8, tileGridSize=(8, 8))
+        l_enh = clahe.apply(l_chan)
+        crop_bgr = cv2.cvtColor(cv2.merge((l_enh, a_chan, b_chan)), cv2.COLOR_LAB2BGR)
+    return crop_bgr
+
+
 def crop_external_header_variant(
     image_bgr: np.ndarray, *, top_ratio: float = 0.45
 ) -> bytes | None:
     """Lock 2: top header strip crop for external/BMB Variant & Name OCR.
 
-    Increased default top_ratio from 0.18 to 0.45 to ensure the
-    "ISM VA FAMILIYA" row is captured on all BMB layout variations.
+    Uses ``top_ratio=0.45`` by default to capture the ``ISM VA FAMILIYA`` row
+    across BMB layout variations, with lightweight dark-table margin trimming
+    and LAB CLAHE contrast enhancement.
     """
     if image_bgr is None or image_bgr.size == 0:
         return None
@@ -1329,6 +1368,7 @@ def crop_external_header_variant(
             (1400, max(1, int(round(crop.shape[0] * scale)))),
             interpolation=cv2.INTER_AREA,
         )
+    crop = _enhance_header_for_ocr(crop)
     ok, buf = cv2.imencode(".jpg", crop, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
     return buf.tobytes() if ok else None
 
@@ -1490,12 +1530,6 @@ def annotate_and_save(
             for q, info in per_question.items()
         }
 
-    anomalies = grading_result.get("anomalies", []) or {}
-    if isinstance(anomalies, list):
-        anomaly_lookup = {a.get("question"): a for a in anomalies}
-    else:
-        anomaly_lookup = anomalies
-
     # Use pre-computed grading totals when provided (grade_submission / PATCH),
     # otherwise compute from closed OMR answers (Phase 2 standalone usage).
     if "score" in grading_result and "total" in grading_result:
@@ -1553,7 +1587,6 @@ def annotate_and_save(
     #   amber  -> uncertain / low-confidence / double-marked / blank
     closed = {} if is_external else ((template_map or {}).get("closed_questions", {}) or {})
     for q, info in closed.items():
-        stype = info.get("type", "mcq_4")
         bubbles = info.get("bubbles", {}) or {}
         ans = answers.get(q, {})
         state = ans.get("state", "blank")

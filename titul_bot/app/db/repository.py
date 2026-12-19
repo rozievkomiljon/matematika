@@ -96,7 +96,9 @@ async def get_teacher(
 
 
 async def get_teachers(session: AsyncSession) -> list[Teacher]:
-    result = await session.execute(select(Teacher).order_by(Teacher.created_at.desc()))
+    result = await session.execute(
+        select(Teacher).order_by(Teacher.created_at.desc(), Teacher.id.desc())
+    )
     return list(result.scalars().all())
 
 
