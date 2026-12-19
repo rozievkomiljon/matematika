@@ -33,10 +33,11 @@ from app.db.repository import (
 )
 from app.services.cleanup_service import safe_remove_file
 from app.services.export_service import (
-    format_exam_results,
     export_exam_excel,
     export_exam_zip_async,
+    format_exam_results,
 )
+from app.services.pdf_report_service import generate_exam_pdf_report
 
 router = Router(name="export")
 
@@ -84,9 +85,15 @@ async def cb_exam_results(callback: CallbackQuery, state: FSMContext) -> None:
         inline_keyboard=[
             [
                 InlineKeyboardButton(
-                    text="📥 Excel (.xlsx)",
+                    text="📊 Excel yuklab olish",
                     callback_data=f"export:xlsx:{exam_id}",
                 ),
+                InlineKeyboardButton(
+                    text="📄 PDF hisobot",
+                    callback_data=f"export:pdf:{exam_id}",
+                ),
+            ],
+            [
                 InlineKeyboardButton(
                     text="📦 Rasmlar (.zip)",
                     callback_data=f"export:zip:{exam_id}",
@@ -154,6 +161,46 @@ async def cb_export_xlsx(callback: CallbackQuery) -> None:
         await callback.message.answer_document(
             BufferedInputFile(xlsx_bytes, filename=f"{safe_title}_natijalar.xlsx"),
             caption="📥 Excel natija jadvali tayyor.",
+        )
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("export:pdf:"))
+async def cb_export_pdf(callback: CallbackQuery) -> None:
+    """Generate and deliver a clean 2-page (auto-paginated) Uzbek PDF report."""
+    exam_id = int(callback.data.split(":")[2])
+    teacher_id = await _ensure_actor_teacher_id(callback)
+    async with async_session_factory() as session:
+        exam = await get_exam(session, exam_id=exam_id, teacher_id=teacher_id)
+        teacher = await get_teacher(session, teacher_id=teacher_id) if teacher_id else None
+        submissions = (
+            await get_submissions_by_exam(session, exam_id=exam_id) if exam else []
+        )
+
+    if not exam:
+        await callback.answer("❌ Imtihon topilmadi.")
+        return
+
+    safe_title = _safe_export_name(exam.title, fallback=f"exam_{exam_id}")
+    teacher_name = getattr(teacher, "full_name", None) or None
+    with tempfile.TemporaryDirectory(prefix="titul_pdf_report_") as tmpdir:
+        output_path = os.path.join(tmpdir, f"exam_{exam_id}_report.pdf")
+        try:
+            await asyncio.to_thread(
+                generate_exam_pdf_report,
+                exam,
+                submissions,
+                output_path,
+                teacher_name=teacher_name,
+            )
+            pdf_bytes = Path(output_path).read_bytes()
+        finally:
+            safe_remove_file(output_path)
+
+    if callback.message is not None:
+        await callback.message.answer_document(
+            BufferedInputFile(pdf_bytes, filename=f"{safe_title}_hisobot.pdf"),
+            caption=f"📄 {exam.title} — PDF hisobot ({len(submissions)} ta o'quvchi).",
         )
     await callback.answer()
 

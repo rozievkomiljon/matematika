@@ -195,6 +195,16 @@ def exam_dashboard_keyboard(
             ],
             [
                 InlineKeyboardButton(
+                    text="📊 Excel yuklab olish",
+                    callback_data=f"export:xlsx:{exam_id}",
+                ),
+                InlineKeyboardButton(
+                    text="📄 PDF hisobot",
+                    callback_data=f"export:pdf:{exam_id}",
+                ),
+            ],
+            [
+                InlineKeyboardButton(
                     text="📊 Guruh natijalari",
                     callback_data=f"dashboard:results:{exam_id}",
                 )
@@ -757,8 +767,19 @@ def delete_confirm_keyboard(submission_id: int) -> InlineKeyboardMarkup:
 
 
 def batch_summary_keyboard(exam_id: int, flagged_count: int) -> InlineKeyboardMarkup:
-    """Batch summary actions: review queue, results, group & student publishing."""
-    rows: list[list[InlineKeyboardButton]] = []
+    """Batch summary actions: Excel + PDF exports, review queue, results, publishing."""
+    rows: list[list[InlineKeyboardButton]] = [
+        [
+            InlineKeyboardButton(
+                text="📊 Excel yuklab olish",
+                callback_data=f"export:xlsx:{exam_id}",
+            ),
+            InlineKeyboardButton(
+                text="📄 PDF hisobot",
+                callback_data=f"export:pdf:{exam_id}",
+            ),
+        ]
+    ]
     if flagged_count > 0:
         rows.append(
             [
@@ -1026,19 +1047,23 @@ def exam_analytics_keyboard(exam_id: int) -> InlineKeyboardMarkup:
         inline_keyboard=[
             [
                 InlineKeyboardButton(
-                    text="📥 Excel hisobot",
+                    text="📊 Excel yuklab olish",
                     callback_data=f"export:xlsx:{exam_id}",
                 ),
                 InlineKeyboardButton(
-                    text="📦 Rasmlar (.zip)",
-                    callback_data=f"export:zip:{exam_id}",
+                    text="📄 PDF hisobot",
+                    callback_data=f"export:pdf:{exam_id}",
                 ),
             ],
             [
                 InlineKeyboardButton(
+                    text="📦 Rasmlar (.zip)",
+                    callback_data=f"export:zip:{exam_id}",
+                ),
+                InlineKeyboardButton(
                     text="📊 Guruh natijalari",
                     callback_data=f"dashboard:results:{exam_id}",
-                )
+                ),
             ],
             [
                 InlineKeyboardButton(

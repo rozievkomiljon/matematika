@@ -79,7 +79,7 @@ def match_student_name(
         return ocr_name
 
     norm_ocr = _normalize_name(ocr_name)
-    if not norm_ocr:
+    if not norm_ocr or norm_ocr.startswith("nomalum") or norm_ocr in ("unknown", "null", "none"):
         return ocr_name
 
     best_name: str | None = None

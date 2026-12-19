@@ -298,11 +298,17 @@ def build_batch_summary(
     *,
     title: str = "Albom yakunlandi",
     failed_pages: list[tuple[int, str]] | None = None,
+    is_rasch: bool = False,
+    rasch_data: dict[str, Any] | None = None,
 ) -> tuple[str, int]:
     """Build the album / PDF ``Batch Summary Card`` text and flagged count.
 
     Each result item is the dict returned by ``_grade_image_bgr``:
     ``{"student_name", "score", "total", "percentage", "wrong", "anomalies", "variant", ...}``.
+
+    When ``is_rasch=True`` and ``rasch_data`` is supplied (computed across the
+    whole exam cohort in DB after all sheets finish), Top-3 ranking, grades,
+    and mean T-ball reflect the final cohort-wide UZBMB 1PL Rasch results.
     """
     count = len(results)
     failed_pages = failed_pages or []
@@ -341,11 +347,31 @@ def build_batch_summary(
             v_key = str(raw_v).strip()
             variant_counts[v_key] = variant_counts.get(v_key, 0) + 1
 
-    top = sorted(
-        results,
-        key=lambda r: (float(r.get("percentage") or 0.0), float(r.get("score") or 0.0)),
-        reverse=True,
-    )[:3]
+    per_sub_rasch = (rasch_data or {}).get("per_submission") or {} if is_rasch else {}
+
+    def _rasch_entry(item: dict[str, Any]) -> dict[str, Any] | None:
+        if not per_sub_rasch:
+            return None
+        sid = item.get("submission_id")
+        if sid is None:
+            return None
+        return per_sub_rasch.get(int(sid)) or per_sub_rasch.get(sid)
+
+    if is_rasch and per_sub_rasch:
+        top = sorted(
+            results,
+            key=lambda r: (
+                float((_rasch_entry(r) or {}).get("t_score", 0.0)),
+                float(r.get("score") or 0.0),
+            ),
+            reverse=True,
+        )[:3]
+    else:
+        top = sorted(
+            results,
+            key=lambda r: (float(r.get("percentage") or 0.0), float(r.get("score") or 0.0)),
+            reverse=True,
+        )[:3]
 
     lines = [
         f"✅ <b>{html.escape(title)}</b>",
@@ -364,14 +390,35 @@ def build_batch_summary(
         f"📊 O'rtacha: <b>{_num(round(average, 1))}%</b> "
         f"({_num(round(avg_score, 1))} ball)"
     )
+    if is_rasch and per_sub_rasch:
+        t_vals = [
+            float(e["t_score"])
+            for r in results
+            if (e := _rasch_entry(r)) is not None and "t_score" in e
+        ]
+        if t_vals:
+            avg_t = sum(t_vals) / len(t_vals)
+            lines.append(f"📐 Rash o'rtacha T-ball: <b>{avg_t:.1f}</b>")
+        if (rasch_data or {}).get("is_small_cohort"):
+            cohort_n = int((rasch_data or {}).get("cohort_size") or count)
+            lines.append(f"ℹ️ Kichik guruh rejimi (N={cohort_n})")
     if top:
         lines.append("🏆 Eng yaxshilar:")
         for idx, item in enumerate(top, 1):
             name = html.escape(str(item.get("student_name") or "Noma’lum"))
-            lines.append(
-                f"{idx}. {name} — {_num(item.get('score'))}/"
-                f"{_num(item.get('total'))} ({_num(item.get('percentage'))}%)"
-            )
+            r_exp = _rasch_entry(item)
+            if r_exp is not None:
+                t_val = float(r_exp.get("t_score", 50.0))
+                grade = html.escape(str(r_exp.get("grade", "")))
+                lines.append(
+                    f"{idx}. {name} — {_num(item.get('score'))}/"
+                    f"{_num(item.get('total'))} | <b>{t_val:.1f} ({grade})</b>"
+                )
+            else:
+                lines.append(
+                    f"{idx}. {name} — {_num(item.get('score'))}/"
+                    f"{_num(item.get('total'))} ({_num(item.get('percentage'))}%)"
+                )
     if flagged:
         lines.append(f"⚠️ Tekshirish kerak: <b>{flagged}</b> ta")
     if failed_pages:

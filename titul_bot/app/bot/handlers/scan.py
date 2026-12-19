@@ -295,7 +295,46 @@ async def _get_submission_rasch_explanation(
 _MEDIA_GROUP_BUFFER: dict[str, list[Message]] = {}
 _MEDIA_GROUP_TIMERS: dict[str, Any] = {}
 _MEDIA_GROUP_EXAM_IDS: dict[str, int | None] = {}
+_EXAM_SAVE_LOCKS: dict[int, asyncio.Lock] = {}
 _MEDIA_GROUP_FLUSH_DELAY = 1.5  # seconds
+
+
+def _get_exam_save_lock(exam_id: int) -> asyncio.Lock:
+    """Per-exam async lock preventing race conditions on concurrent duplicate checks."""
+    if len(_EXAM_SAVE_LOCKS) > 256:
+        # Prune unlocked entries so memory stays bounded on the 700 MB VPS.
+        for k in [eid for eid, lck in _EXAM_SAVE_LOCKS.items() if not lck.locked()]:
+            _EXAM_SAVE_LOCKS.pop(k, None)
+    lock = _EXAM_SAVE_LOCKS.get(exam_id)
+    if lock is None:
+        lock = asyncio.Lock()
+        _EXAM_SAVE_LOCKS[exam_id] = lock
+    return lock
+
+
+async def _compute_exam_rasch_for_summary(
+    exam_id: int | None,
+) -> tuple[bool, dict[str, Any] | None]:
+    """Recompute cohort-wide 1PL Rasch across ALL DB submissions for ``exam_id``."""
+    if exam_id is None:
+        return False, None
+    try:
+        async with async_session_factory() as session:
+            exam = await get_exam(session, exam_id=int(exam_id))
+            if not exam or not is_milliy_sertifikat_45(exam):
+                return False, None
+            all_subs = await get_submissions_by_exam(session, exam_id=int(exam_id))
+        if not all_subs:
+            return True, None
+        answer_key = getattr(exam, "answer_key_json", None) or {}
+        variants_map = (
+            exam.get_variants_map() if hasattr(exam, "get_variants_map") else None
+        )
+        rasch = compute_rasch_1pl(all_subs, answer_key, variants_map=variants_map)
+        return True, rasch
+    except Exception as exc:  # noqa: BLE001 - never block batch summary delivery
+        logger.warning("Batch Rasch recomputation failed for exam %s: %s", exam_id, exc)
+        return False, None
 _MAX_ALBUM_SIZE = 10  # Telegram album hard limit; protects VPS RAM
 _ALBUM_CONCURRENCY = 3
 _BATCH_PACING_DELAY = 1.5  # polite inter-sheet delay for real Vision API bursts
@@ -364,7 +403,7 @@ async def _flush_media_group(user_id: int, media_group_id: str, bot: Any) -> Non
     async def _update_progress() -> None:
         if status_id is None:
             return
-        await _edit_status(f"⏳ Tekshirilmoqda: {done}/{total}...")
+        await _edit_status(f"⏳ {done}/{total} tekshirildi...")
 
     async def _process_bounded(msg: Message) -> None:
         nonlocal done
@@ -388,9 +427,18 @@ async def _flush_media_group(user_id: int, media_group_id: str, bot: Any) -> Non
 
     await asyncio.gather(*(_process_bounded(msg) for msg in messages))
 
-    summary_text, flagged = build_batch_summary(results)
-    summary_markup = None
     exam_id = (results[0].get("exam_id") if results else None) or exam_id_override
+    is_rasch_exam, rasch_summary = (
+        await _compute_exam_rasch_for_summary(int(exam_id))
+        if results and exam_id is not None
+        else (False, None)
+    )
+    summary_text, flagged = build_batch_summary(
+        results,
+        is_rasch=is_rasch_exam,
+        rasch_data=rasch_summary,
+    )
+    summary_markup = None
     if results and exam_id is not None:
         summary_markup = batch_summary_keyboard(int(exam_id), flagged)
 
@@ -1027,31 +1075,32 @@ async def _grade_image_bgr(
         if variant_warning:
             saved_answers_json["variant_warning"] = variant_warning
 
-        async with async_session_factory() as session:
-            submission = await create_submission(
-                session,
-                exam_id=detected_exam_id,
-                student_name=student_name,
-                raw_ocr_name=raw_ocr_name,
-                variant=detected_variant,
-                score=float(grading_result["score"]),
-                total=float(grading_result["total"]),
-                answers_json=saved_answers_json,
-                low_confidence_json={},
-                anomalies_json=grading_result.get("anomalies", []),
-                raw_image_path=raw_image_path,
-                annotated_image_path=saved_path,
-                renamed_filename=renamed_filename,
-            )
-            await session.commit()
-            submission_id = submission.id
-            duplicate_sub = await find_duplicate_submission(
-                session,
-                exam_id=detected_exam_id,
-                student_name=student_name,
-                exclude_submission_id=submission_id,
-            )
-            duplicate_of_id = int(duplicate_sub.id) if duplicate_sub is not None else None
+        async with _get_exam_save_lock(detected_exam_id):
+            async with async_session_factory() as session:
+                submission = await create_submission(
+                    session,
+                    exam_id=detected_exam_id,
+                    student_name=student_name,
+                    raw_ocr_name=raw_ocr_name,
+                    variant=detected_variant,
+                    score=float(grading_result["score"]),
+                    total=float(grading_result["total"]),
+                    answers_json=saved_answers_json,
+                    low_confidence_json={},
+                    anomalies_json=grading_result.get("anomalies", []),
+                    raw_image_path=raw_image_path,
+                    annotated_image_path=saved_path,
+                    renamed_filename=renamed_filename,
+                )
+                await session.commit()
+                submission_id = submission.id
+                duplicate_sub = await find_duplicate_submission(
+                    session,
+                    exam_id=detected_exam_id,
+                    student_name=student_name,
+                    exclude_submission_id=submission_id,
+                )
+                duplicate_of_id = int(duplicate_sub.id) if duplicate_sub is not None else None
 
         score = float(grading_result["score"])
         total = float(grading_result["total"])
@@ -1533,10 +1582,17 @@ async def _process_pdf_document(
     final_exam_id = (
         int(results[0]["exam_id"]) if results and results[0].get("exam_id") else int(exam_id)
     )
+    is_rasch_exam, rasch_summary = (
+        await _compute_exam_rasch_for_summary(final_exam_id)
+        if results
+        else (False, None)
+    )
     summary_text, flagged = build_batch_summary(
         results,
         title="PDF tekshiruv yakunlandi",
         failed_pages=failed_pages,
+        is_rasch=is_rasch_exam,
+        rasch_data=rasch_summary,
     )
     summary_markup = (
         batch_summary_keyboard(final_exam_id, flagged) if results else None
@@ -1699,10 +1755,17 @@ async def cb_sub_rename(callback: CallbackQuery, state: FSMContext) -> None:
         active_exam_id=submission.exam_id,
         scan_exam_id=submission.exam_id,
     )
+    is_unknown_name = "noma" in (ref_name or "").lower() and "lum" in (ref_name or "").lower()
     if suggestions:
+        prompt_txt = (
+            "⚠️ Ism aniq o'qilmadi. Ro'yxatdan tanlang yoki "
+            "<b>✍️ Qo'lda yozish</b> orqali kiriting:"
+            if is_unknown_name
+            else "Eng yaqin ismlardan birini tanlang yoki "
+            "<b>✍️ Qo'lda yozish</b> orqali kiriting:"
+        )
         await callback.message.answer(
-            "Eng yaqin ismlardan birini tanlang yoki "
-            "<b>✍️ Qo'lda yozish</b> orqali kiriting:",
+            prompt_txt,
             reply_markup=rename_suggestions_keyboard(submission_id, suggestions),
         )
     else:
