@@ -734,18 +734,24 @@ def test_bot_exam_creation_supports_combined_v1_v2_paste():
 def test_api_scan_auto_detects_variant_2_and_grades_against_v2(tmp_path):
     """POST /api/scan detects Variant 2 from QR and grades against V2 answer key."""
     from fastapi.testclient import TestClient
+    import time
+    import hmac
+    import hashlib
+    import json
+    import urllib.parse
 
     from app.api.main import app
 
     sections = [{"type": "mcq_4", "start": 1, "end": 5}]
+    telegram_id = 990205
 
     async def _setup():
         await init_db()
         async with async_session_factory() as session:
-            teacher = await get_teacher(session, telegram_id=990205)
+            teacher = await get_teacher(session, telegram_id=telegram_id)
             if teacher is None:
                 teacher = await create_teacher(
-                    session, telegram_id=990205, full_name="API Variant Teacher"
+                    session, telegram_id=telegram_id, full_name="API Variant Teacher"
                 )
             exam = await create_exam(
                 session,
@@ -784,6 +790,20 @@ def test_api_scan_auto_detects_variant_2_and_grades_against_v2(tmp_path):
     ok, buf = cv2.imencode(".jpg", sheet_v2)
     assert ok
 
+    # Build valid initData for the exam's teacher
+    bot_token = settings.TELEGRAM_BOT_TOKEN or "123456:test"
+    user_json = json.dumps({"id": telegram_id, "first_name": "API", "username": "api_variant_teacher"})
+    fields = {
+        "auth_date": str(int(time.time())),
+        "query_id": "AAEAAAE",
+        "user": user_json,
+    }
+    data_check_string = "\n".join(f"{k}={fields[k]}" for k in sorted(fields))
+    secret_key = hmac.new(b"WebAppData", bot_token.encode(), hashlib.sha256).digest()
+    h = hmac.new(secret_key, data_check_string.encode(), hashlib.sha256).hexdigest()
+    fields["hash"] = h
+    init_data = urllib.parse.urlencode(fields)
+
     prev_dev = settings.DEV_MODE
     prev_ocr = settings.OCR_MODE
     settings.DEV_MODE = True
@@ -793,7 +813,7 @@ def test_api_scan_auto_detects_variant_2_and_grades_against_v2(tmp_path):
             resp = client.post(
                 "/api/scan",
                 files={"file": ("v2.jpg", buf.tobytes(), "image/jpeg")},
-                data={"exam_id": str(exam_id), "telegram_init_data": ""},
+                data={"exam_id": str(exam_id), "telegram_init_data": init_data},
             )
         assert resp.status_code == 200, resp.text
         payload = resp.json()

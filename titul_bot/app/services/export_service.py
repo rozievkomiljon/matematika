@@ -67,6 +67,25 @@ def _clean_num(val: float) -> int | float:
     return int(val) if float(val).is_integer() else round(float(val), 2)
 
 
+def _sanitize_excel_value(val: Any) -> Any:
+    """Sanitize a value for safe Excel cell insertion to prevent formula injection.
+
+    Prepends a single quote to strings starting with ``=``, ``+``, ``-``, ``@``
+    or strings that look like Excel formulas/functions. Also handles ``None``.
+    """
+    if val is None:
+        return ""
+    if isinstance(val, (int, float)):
+        return val
+    s = str(val)
+    if not s:
+        return s
+    # Formula injection prefixes: = + - @ and also tab/space then =
+    if s[0] in ("=", "+", "-", "@") or s.lstrip().startswith("="):
+        return "'" + s
+    return s
+
+
 def _ordered_submissions(
     submissions: list[Any],
     *,
@@ -786,7 +805,7 @@ def export_exam_excel(
         _style_header_cell(ws.cell(row=1, column=col))
 
     for rank_idx, (orig_idx, sub) in enumerate(ordered, start=1):
-        name = sub.student_name or "Noma'lum"
+        name = _sanitize_excel_value(sub.student_name or "Noma'lum")
         score = float(sub.score or 0)
         total = float(sub.total or 0)
         pct = float(sub.percentage or 0)
@@ -796,10 +815,10 @@ def export_exam_excel(
         if isinstance(sub.answers_json, dict):
             w = sub.answers_json.get("wrong", [])
             if isinstance(w, list):
-                wrong_list = [str(x) for x in w]
+                wrong_list = [_sanitize_excel_value(str(x)) for x in w]
 
         raw_var = str(getattr(sub, "variant", "1") or "1").strip()
-        variant_label = raw_var if raw_var.upper().startswith("V") else f"V{raw_var}"
+        variant_label = _sanitize_excel_value(raw_var if raw_var.upper().startswith("V") else f"V{raw_var}")
 
         delta_val = _lookup_progress_delta(name, progress_deltas) if has_deltas else None
         if delta_val is None:
@@ -823,13 +842,13 @@ def export_exam_excel(
                 round(float(exp.get("logit", 0.0)), 2),
                 round(float(exp.get("z_score", 0.0)), 2),
                 round(float(exp.get("t_score", 50.0)), 1),
-                str(exp.get("grade", UZBMB_NO_CERT_LABEL)),
-                str(exp.get("gap_text", "—")),
+                _sanitize_excel_value(str(exp.get("grade", UZBMB_NO_CERT_LABEL))),
+                _sanitize_excel_value(str(exp.get("gap_text", "—"))),
                 round(float((tiers.get(TIER_OSON) or {}).get("pct", 0.0)), 1),
                 round(float((tiers.get(TIER_ORTA) or {}).get("pct", 0.0)), 1),
                 round(float((tiers.get(TIER_QIYIN) or {}).get("pct", 0.0)), 1),
-                str(exp.get("reason_text", "—")),
-                ", ".join(str(x) for x in row_wrong) if row_wrong else "—",
+                _sanitize_excel_value(str(exp.get("reason_text", "—"))),
+                _sanitize_excel_value(", ".join(str(x) for x in row_wrong) if row_wrong else "—"),
             ]
         else:
             row = [
@@ -839,7 +858,7 @@ def export_exam_excel(
                 _clean_num(score),
                 _clean_num(total),
                 round(pct, 2),
-                ", ".join(wrong_list) if wrong_list else "—",
+                _sanitize_excel_value(", ".join(wrong_list) if wrong_list else "—"),
             ]
 
         if has_deltas:
@@ -942,7 +961,7 @@ def export_exam_excel(
         for row_idx, (q, q_info) in enumerate(per_question.items(), start=2):
             item = analysis_pq.get(str(q), {})
             wrong_value = item.get("most_common_wrong")
-            wrong_text = (
+            wrong_text = _sanitize_excel_value(
                 f"{wrong_value} ({item.get('most_common_wrong_count', 0)} ta)"
                 if wrong_value not in (None, "")
                 else "—"
@@ -986,7 +1005,7 @@ def export_exam_excel(
         for row_idx, (q, _, _) in enumerate(questions, start=2):
             item = analysis_pq.get(str(q), {})
             wrong_value = item.get("most_common_wrong")
-            wrong_text = (
+            wrong_text = _sanitize_excel_value(
                 f"{wrong_value} ({item.get('most_common_wrong_count', 0)} ta)"
                 if wrong_value not in (None, "")
                 else "—"

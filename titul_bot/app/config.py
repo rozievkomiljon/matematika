@@ -53,7 +53,7 @@ class Settings(BaseSettings):
     CLEANUP_MAX_AGE_DAYS: int = 1
 
     # WebApp / Dev
-    DEV_MODE: bool = True                       # bypass Telegram initData validation in dev
+    DEV_MODE: bool = False                      # bypass Telegram initData validation in dev (MUST be False in production)
     WEBAPP_URL: str = ""                        # public HTTPS URL for Mini App (e.g. https://titul.example.com)
 
     @property

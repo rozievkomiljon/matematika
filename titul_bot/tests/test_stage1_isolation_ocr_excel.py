@@ -115,9 +115,10 @@ def _fake_callback(user_id: int, full_name: str, data: str) -> SimpleNamespace:
 
 
 def _build_webapp_init_data(user_id: int, bot_token: str, username: str = "ustoz") -> str:
+    import time
     user_json = json.dumps({"id": user_id, "first_name": "Ustoz", "username": username})
     fields = {
-        "auth_date": "1734000000",
+        "auth_date": str(int(time.time())),
         "query_id": "AAEAAAE",
         "user": user_json,
     }

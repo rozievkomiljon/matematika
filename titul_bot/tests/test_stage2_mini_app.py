@@ -52,8 +52,9 @@ async def miniapp_db(tmp_path, monkeypatch):
 
 
 def _build_init_data(user_id: int, bot_token: str, first_name: str = "Ustoz") -> str:
+    import time
     fields = {
-        "auth_date": "1734000000",
+        "auth_date": str(int(time.time())),
         "query_id": "AAEAAAE",
         "user": json.dumps({"id": user_id, "first_name": first_name, "username": f"u{user_id}"}),
     }

@@ -1021,7 +1021,8 @@ def compute_rasch_1pl(
         if is_small_cohort:
             alpha = 0.0 if n_subs <= 1 else (n_subs / float(SMALL_COHORT_THRESHOLD))
             eff_mean = alpha * sample_mean + (1.0 - alpha) * REF_THETA_MEAN
-            eff_sd = math.sqrt(alpha * (sample_sd ** 2) + (1.0 - alpha) * (REF_THETA_SD ** 2))
+            # Guard against zero variance (all students same score): ensure eff_sd >= REF_THETA_SD * sqrt(1-alpha)
+            eff_sd = math.sqrt(max(1e-12, alpha * (sample_sd ** 2) + (1.0 - alpha) * (REF_THETA_SD ** 2)))
         else:
             eff_mean = sample_mean
             eff_sd = sample_sd if sample_sd > 1e-6 else REF_THETA_SD
@@ -1169,7 +1170,8 @@ def compute_rasch_1pl(
     if is_small_cohort:
         alpha = 0.0 if n_subs <= 1 else (n_subs / float(SMALL_COHORT_THRESHOLD))
         eff_mean = alpha * sample_mean + (1.0 - alpha) * REF_THETA_MEAN
-        eff_sd = math.sqrt(alpha * (sample_sd ** 2) + (1.0 - alpha) * (REF_THETA_SD ** 2))
+        # Guard against zero variance (all students same ability): ensure eff_sd >= REF_THETA_SD * sqrt(1-alpha)
+        eff_sd = math.sqrt(max(1e-12, alpha * (sample_sd ** 2) + (1.0 - alpha) * (REF_THETA_SD ** 2)))
     else:
         eff_mean = sample_mean
         eff_sd = sample_sd if sample_sd > 1e-6 else REF_THETA_SD

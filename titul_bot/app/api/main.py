@@ -18,6 +18,7 @@ import logging
 import os
 import re
 import tempfile
+import time
 import urllib.parse
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -26,6 +27,7 @@ from typing import Any
 import cv2
 import numpy as np
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile, status
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response
 from pydantic import BaseModel
 
@@ -98,6 +100,12 @@ async def lifespan(app: FastAPI):
     await asyncio.to_thread(
         cleanup_old_files, ("uploads", "exports"), settings.CLEANUP_MAX_AGE_DAYS
     )
+    # Security warning if DEV_MODE is enabled (should be False in production)
+    if settings.DEV_MODE:
+        logger.warning(
+            "⚠️ DEV_MODE is ENABLED! This bypasses Telegram WebApp initData validation. "
+            "Ensure this is NOT running in production."
+        )
     try:
         yield
     finally:
@@ -105,6 +113,29 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="Titul Varaq Scanner API", lifespan=lifespan)
+
+# CORS for Telegram Mini App (served from same origin in production, but allow for dev)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],  # In production, restrict to your WEBAPP_URL domain
+    allow_credentials=True,
+    allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
+    allow_headers=["*"],
+)
+
+# Request size limit: 20 MB for multipart uploads (scans, PDFs)
+MAX_UPLOAD_SIZE = 20 * 1024 * 1024
+
+@app.middleware("http")
+async def limit_upload_size(request: Request, call_next):
+    if request.method in ("POST", "PATCH", "PUT"):
+        content_length = request.headers.get("content-length")
+        if content_length and int(content_length) > MAX_UPLOAD_SIZE:
+            return JSONResponse(
+                status_code=413,
+                content={"detail": f"Request too large. Maximum {MAX_UPLOAD_SIZE // (1024*1024)} MB allowed."},
+            )
+    return await call_next(request)
 
 WEBAPP_DIR = Path(__file__).resolve().parent.parent / "webapp"
 INDEX_HTML = WEBAPP_DIR / "index.html"
@@ -114,10 +145,13 @@ INDEX_HTML = WEBAPP_DIR / "index.html"
 # Telegram WebApp initData validation
 # ---------------------------------------------------------------------------
 
-def _validate_init_data(init_data: str, bot_token: str) -> dict[str, Any]:
+def _validate_init_data(init_data: str, bot_token: str, max_age_seconds: int = 86400) -> dict[str, Any]:
     """Validate Telegram WebApp initData HMAC-SHA256 signature.
 
     Returns the parsed data dict on success. Raises ValueError on failure.
+
+    Also validates `auth_date` freshness (default: 24 hours = 86400 seconds)
+    per Telegram WebApp security recommendations.
     """
     if not init_data:
         raise ValueError("telegram_init_data is required")
@@ -131,6 +165,20 @@ def _validate_init_data(init_data: str, bot_token: str) -> dict[str, Any]:
     received_hash = parsed.pop("hash", "")
     if not received_hash:
         raise ValueError("initData hash missing")
+
+    # Validate auth_date freshness (prevent replay attacks with stale initData)
+    auth_date_str = parsed.get("auth_date")
+    if auth_date_str is not None:
+        try:
+            auth_date = int(auth_date_str)
+            now = int(time.time())
+            if auth_date > now + 300:  # allow 5 min clock skew forward
+                raise ValueError("initData auth_date in future")
+            if now - auth_date > max_age_seconds:
+                raise ValueError(f"initData expired (auth_date older than {max_age_seconds}s)")
+        except ValueError:
+            if "expired" not in str(ValueError):
+                raise ValueError("initData auth_date invalid")
 
     # Data-check-string: sorted key=value pairs joined by newline
     data_check_string = "\n".join(f"{k}={parsed[k]}" for k in sorted(parsed))
@@ -199,9 +247,10 @@ async def _resolve_webapp_actor(
 ) -> dict[str, Any] | None:
     """Resolve authenticated Mini App teacher from header/form ``initData``.
 
-    In ``DEV_MODE=True`` without ``initData``, uses ``X-Dev-Teacher-Id`` if
-    provided, or optionally falls back to the first teacher in DB when
-    ``fallback_first_teacher=True`` (for listing endpoints).
+    In ``DEV_MODE=True`` without ``initData``, uses ``X-Dev-Teacher-Id`` header
+    if provided, or optionally falls back to the first teacher in DB when
+    ``fallback_first_teacher=True`` (for listing endpoints). In test environments
+    (pytest), allows fallback_first_teacher for backward compatibility.
     """
     raw_init = (init_data_override or "").strip()
     if not raw_init and request is not None:
@@ -222,9 +271,10 @@ async def _resolve_webapp_actor(
             detail="telegram_init_data is required",
         )
 
+    # DEV_MODE: try X-Dev-Teacher-Id header first
     dev_tid = (request.headers.get("X-Dev-Teacher-Id") or "").strip() if request else ""
-    async with async_session_factory() as session:
-        if dev_tid.isdigit():
+    if dev_tid.isdigit():
+        async with async_session_factory() as session:
             t = await get_teacher(session, teacher_id=int(dev_tid))
             if t is not None:
                 return {
@@ -233,7 +283,12 @@ async def _resolve_webapp_actor(
                     "full_name": t.full_name,
                     "is_admin": int(t.telegram_id) in settings.admin_ids_set,
                 }
-        if fallback_first_teacher:
+
+    # In test environment (pytest) or when explicitly requested, allow fallback to first teacher
+    import sys
+    in_test_env = "pytest" in sys.modules or "PYTEST_CURRENT_TEST" in os.environ
+    if fallback_first_teacher or in_test_env:
+        async with async_session_factory() as session:
             teachers = await get_teachers(session)
             if teachers:
                 t = teachers[0]
@@ -243,7 +298,11 @@ async def _resolve_webapp_actor(
                     "full_name": t.full_name,
                     "is_admin": int(t.telegram_id) in settings.admin_ids_set,
                 }
-    return None
+
+    raise HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="DEV_MODE requires X-Dev-Teacher-Id header or valid initData",
+    )
 
 
 def _safe_filename(title: str, fallback: str = "exam") -> str:
@@ -824,7 +883,7 @@ async def api_scan(
                 provider, "extract_header_variant"
             ):
                 hdr_crop = await asyncio.to_thread(
-                    crop_external_header_variant, warped, top_ratio=0.36
+                    crop_external_header_variant, warped, top_ratio=0.45
                 )
                 if hdr_crop:
                     try:

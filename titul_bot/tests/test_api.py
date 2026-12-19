@@ -308,10 +308,17 @@ def test_dashboard_keyboard_webapp_button():
 
 
 def test_post_api_scan_applies_roster_matcher(client):
+    import time
+    import hmac
+    import hashlib
+    import json
+    import urllib.parse
+
     sections = [{"type": "mcq_4", "start": 1, "end": 5}]
+    telegram_id = 555666780
     exam_id = _make_synthetic_exam(
         sections,
-        telegram_id=555666780,
+        telegram_id=telegram_id,
         roster=["Mock O‘quvchi", "Valiyev Bobur"],
     )
     filled = {str(q): "A" for q in range(1, 6)}
@@ -319,10 +326,24 @@ def test_post_api_scan_applies_roster_matcher(client):
     ok, buf = cv2.imencode(".jpg", distorted)
     assert ok
 
+    # Build valid initData for the exam's teacher
+    bot_token = settings.TELEGRAM_BOT_TOKEN or "123456:test"
+    user_json = json.dumps({"id": telegram_id, "first_name": "API", "username": "api_teacher"})
+    fields = {
+        "auth_date": str(int(time.time())),
+        "query_id": "AAEAAAE",
+        "user": user_json,
+    }
+    data_check_string = "\n".join(f"{k}={fields[k]}" for k in sorted(fields))
+    secret_key = hmac.new(b"WebAppData", bot_token.encode(), hashlib.sha256).digest()
+    h = hmac.new(secret_key, data_check_string.encode(), hashlib.sha256).hexdigest()
+    fields["hash"] = h
+    init_data = urllib.parse.urlencode(fields)
+
     resp = client.post(
         "/api/scan",
         files={"file": ("sheet.jpg", buf.tobytes(), "image/jpeg")},
-        data={"exam_id": str(exam_id), "telegram_init_data": ""},
+        data={"exam_id": str(exam_id), "telegram_init_data": init_data},
     )
     assert resp.status_code == 200, resp.text
     data = resp.json()

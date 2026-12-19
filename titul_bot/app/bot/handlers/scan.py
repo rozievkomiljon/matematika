@@ -279,6 +279,7 @@ async def _get_submission_rasch_explanation(
 # Media group buffering
 # ---------------------------------------------------------------------------
 
+# Key format: "{user_id}:{media_group_id}" to isolate concurrent albums from different users
 _MEDIA_GROUP_BUFFER: dict[str, list[Message]] = {}
 _MEDIA_GROUP_TIMERS: dict[str, Any] = {}
 _MEDIA_GROUP_EXAM_IDS: dict[str, int | None] = {}
@@ -287,11 +288,17 @@ _ALBUM_CONCURRENCY = 3
 _BATCH_PACING_DELAY = 1.5  # polite inter-sheet delay for real Vision API bursts
 
 
-async def _flush_media_group(media_group_id: str, bot: Any) -> None:
+def _media_group_key(user_id: int, media_group_id: str) -> str:
+    """Generate isolated buffer key per user."""
+    return f"{user_id}:{media_group_id}"
+
+
+async def _flush_media_group(user_id: int, media_group_id: str, bot: Any) -> None:
     """Process a buffered media group with live progress + a summary card."""
-    messages = _MEDIA_GROUP_BUFFER.pop(media_group_id, [])
-    _MEDIA_GROUP_TIMERS.pop(media_group_id, None)
-    exam_id_override = _MEDIA_GROUP_EXAM_IDS.pop(media_group_id, None)
+    key = _media_group_key(user_id, media_group_id)
+    messages = _MEDIA_GROUP_BUFFER.pop(key, [])
+    _MEDIA_GROUP_TIMERS.pop(key, None)
+    exam_id_override = _MEDIA_GROUP_EXAM_IDS.pop(key, None)
     if not messages:
         return
 
@@ -853,7 +860,7 @@ async def _grade_image_bgr(
         ):
             # Lock 2: cropped external header strip OCR (0..36% covers BMB layouts)
             ext_header_crop = await asyncio.to_thread(
-                crop_external_header_variant, warped, top_ratio=0.36
+                crop_external_header_variant, warped, top_ratio=0.45
             )
             if ext_header_crop:
                 try:
@@ -920,132 +927,160 @@ async def _grade_image_bgr(
     raw_ocr_name = ocr_result.get("student_name") or "Noma'lum"
     student_name = match_student_name(raw_ocr_name, effective_roster)
 
-    # 7. Grade
-    grading_result = grade_submission(closed_result, ocr_result, answer_key)
+    # Track temp files for cleanup on exception
+    temp_files: list[str] = []
+    raw_image_path = ""
+    saved_path = ""
+    renamed_filename = ""
+    submission_id = 0
+    duplicate_of_id = None
+    score = 0.0
+    total = 0.0
+    pct = 0.0
+    wrong_q = []
+    anomalies = []
+    flagged_count = 0
 
-    # 8. Save clean warped copy & annotate
-    raw_image_path = await asyncio.to_thread(
-        _save_warped_raw_sync, warped, detected_exam_id
-    )
-    output_dir = os.path.join("uploads", "annotated", uuid.uuid4().hex[:10])
-    os.makedirs(output_dir, exist_ok=True)
-    is_external_sheet = not aruco_ok
-    saved_path, renamed_filename = await asyncio.to_thread(
-        annotate_and_save,
-        warped,
-        {} if is_external_sheet else template_map,
-        {**grading_result, "answer_key": answer_key, "variant": detected_variant},
-        student_name,
-        output_dir,
-        is_external=is_external_sheet,
-    )
+    try:
+        # 7. Grade
+        grading_result = grade_submission(closed_result, ocr_result, answer_key)
 
-    # 9. Save submission to DB
-    per_question = grading_result.get("per_question", {})
-    closed_key = (answer_key.get("closed") or {}) if isinstance(answer_key, dict) else {}
-    open_key = (answer_key.get("open") or {}) if isinstance(answer_key, dict) else {}
-    saved_answers_json: dict[str, Any] = {
-        "closed": {
-            q: per_question[q].get("student_answer")
-            for q in closed_key
-            if q in per_question
-        },
-        "open": {
-            q: per_question[q].get("student_answer")
-            for q in open_key
-            if q in per_question
-        },
-        "wrong": grading_result.get("wrong_questions", []),
-    }
-    if is_external_sheet:
-        saved_answers_json["is_external"] = True
-    if variant_undetected:
-        saved_answers_json["variant_undetected"] = True
-    if variant_source and variant_source != "default":
-        saved_answers_json["variant_source"] = variant_source
-    if variant_warning:
-        saved_answers_json["variant_warning"] = variant_warning
-
-    async with async_session_factory() as session:
-        submission = await create_submission(
-            session,
-            exam_id=detected_exam_id,
-            student_name=student_name,
-            raw_ocr_name=raw_ocr_name,
-            variant=detected_variant,
-            score=float(grading_result["score"]),
-            total=float(grading_result["total"]),
-            answers_json=saved_answers_json,
-            low_confidence_json={},
-            anomalies_json=grading_result.get("anomalies", []),
-            raw_image_path=raw_image_path,
-            annotated_image_path=saved_path,
-            renamed_filename=renamed_filename,
+        # 8. Save clean warped copy & annotate
+        raw_image_path = await asyncio.to_thread(
+            _save_warped_raw_sync, warped, detected_exam_id
         )
-        await session.commit()
-        submission_id = submission.id
-        duplicate_sub = await find_duplicate_submission(
-            session,
-            exam_id=detected_exam_id,
-            student_name=student_name,
-            exclude_submission_id=submission_id,
-        )
-        duplicate_of_id = int(duplicate_sub.id) if duplicate_sub is not None else None
-
-    score = float(grading_result["score"])
-    total = float(grading_result["total"])
-    pct = float(grading_result["percentage"])
-    wrong_q = grading_result.get("wrong_questions", [])
-    anomalies = grading_result.get("anomalies", [])
-    flagged_count = len(
-        {str(q) for q in wrong_q}
-        | {
-            str(a.get("question"))
-            for a in anomalies
-            if isinstance(a, dict) and a.get("question") is not None
-        }
-    )
-
-    # 10. Optionally send annotated image as Document (single photo & albums)
-    if send_document_to is not None:
-        rasch_explanation = await _get_submission_rasch_explanation(exam, int(submission_id))
-        caption = build_result_caption(
+        if raw_image_path:
+            temp_files.append(raw_image_path)
+        output_dir = os.path.join("uploads", "annotated", uuid.uuid4().hex[:10])
+        os.makedirs(output_dir, exist_ok=True)
+        is_external_sheet = not aruco_ok
+        saved_path, renamed_filename = await asyncio.to_thread(
+            annotate_and_save,
+            warped,
+            {} if is_external_sheet else template_map,
+            {**grading_result, "answer_key": answer_key, "variant": detected_variant},
             student_name,
-            score,
-            total,
-            pct,
-            wrong_questions=wrong_q,
-            anomalies=anomalies,
-            per_question=grading_result.get("per_question"),
-            variant=detected_variant,
-            variant_undetected=variant_undetected,
-            variant_warning=variant_warning,
-            variant_source=variant_source,
-            rasch_explanation=rasch_explanation,
+            output_dir,
+            is_external=is_external_sheet,
         )
-        if duplicate_of_id is not None:
-            caption = safe_caption(
-                f"{caption}\n⚠️ <b>Diqqat:</b> {html.escape(student_name)} "
-                "ushbu imtihonda allaqachon tekshirilgan!"
-            )
-        await _send_submission_document_and_cleanup(
-            send_document_to,
-            submission_id=int(submission_id),
-            annotated_path=saved_path,
-            raw_path=raw_image_path,
-            filename=renamed_filename,
-            caption=caption,
-            reply_markup=submission_actions_keyboard(
-                submission_id,
-                flagged_count,
+        if saved_path:
+            temp_files.append(saved_path)
+
+        # 9. Save submission to DB
+        per_question = grading_result.get("per_question", {})
+        closed_key = (answer_key.get("closed") or {}) if isinstance(answer_key, dict) else {}
+        open_key = (answer_key.get("open") or {}) if isinstance(answer_key, dict) else {}
+        saved_answers_json: dict[str, Any] = {
+            "closed": {
+                q: per_question[q].get("student_answer")
+                for q in closed_key
+                if q in per_question
+            },
+            "open": {
+                q: per_question[q].get("student_answer")
+                for q in open_key
+                if q in per_question
+            },
+            "wrong": grading_result.get("wrong_questions", []),
+        }
+        if is_external_sheet:
+            saved_answers_json["is_external"] = True
+        if variant_undetected:
+            saved_answers_json["variant_undetected"] = True
+        if variant_source and variant_source != "default":
+            saved_answers_json["variant_source"] = variant_source
+        if variant_warning:
+            saved_answers_json["variant_warning"] = variant_warning
+
+        async with async_session_factory() as session:
+            submission = await create_submission(
+                session,
+                exam_id=detected_exam_id,
+                student_name=student_name,
+                raw_ocr_name=raw_ocr_name,
                 variant=detected_variant,
-                available_variants=exam.available_variants,
-                duplicate_of_id=duplicate_of_id,
-            ),
+                score=float(grading_result["score"]),
+                total=float(grading_result["total"]),
+                answers_json=saved_answers_json,
+                low_confidence_json={},
+                anomalies_json=grading_result.get("anomalies", []),
+                raw_image_path=raw_image_path,
+                annotated_image_path=saved_path,
+                renamed_filename=renamed_filename,
+            )
+            await session.commit()
+            submission_id = submission.id
+            duplicate_sub = await find_duplicate_submission(
+                session,
+                exam_id=detected_exam_id,
+                student_name=student_name,
+                exclude_submission_id=submission_id,
+            )
+            duplicate_of_id = int(duplicate_sub.id) if duplicate_sub is not None else None
+
+        score = float(grading_result["score"])
+        total = float(grading_result["total"])
+        pct = float(grading_result["percentage"])
+        wrong_q = grading_result.get("wrong_questions", [])
+        anomalies = grading_result.get("anomalies", [])
+        flagged_count = len(
+            {str(q) for q in wrong_q}
+            | {
+                str(a.get("question"))
+                for a in anomalies
+                if isinstance(a, dict) and a.get("question") is not None
+            }
         )
-    else:
-        # Batch PDF mode: drop duplicate raw copy immediately so uploads/raw stays empty
-        safe_remove_file(raw_image_path)
+
+        # 10. Optionally send annotated image as Document (single photo & albums)
+        if send_document_to is not None:
+            rasch_explanation = await _get_submission_rasch_explanation(exam, int(submission_id))
+            caption = build_result_caption(
+                student_name,
+                score,
+                total,
+                pct,
+                wrong_questions=wrong_q,
+                anomalies=anomalies,
+                per_question=grading_result.get("per_question"),
+                variant=detected_variant,
+                variant_undetected=variant_undetected,
+                variant_warning=variant_warning,
+                variant_source=variant_source,
+                rasch_explanation=rasch_explanation,
+            )
+            if duplicate_of_id is not None:
+                caption = safe_caption(
+                    f"{caption}\n⚠️ <b>Diqqat:</b> {html.escape(student_name)} "
+                    "ushbu imtihonda allaqachon tekshirilgan!"
+                )
+            await _send_submission_document_and_cleanup(
+                send_document_to,
+                submission_id=int(submission_id),
+                annotated_path=saved_path,
+                raw_path=raw_image_path,
+                filename=renamed_filename,
+                caption=caption,
+                reply_markup=submission_actions_keyboard(
+                    submission_id,
+                    flagged_count,
+                    variant=detected_variant,
+                    available_variants=exam.available_variants,
+                    duplicate_of_id=duplicate_of_id,
+                ),
+            )
+            # Files cleaned up by _send_submission_document_and_cleanup
+            temp_files.clear()
+        else:
+            # Batch PDF mode: drop duplicate raw copy immediately so uploads/raw stays empty
+            safe_remove_file(raw_image_path)
+            temp_files.clear()
+
+    except Exception:
+        # Clean up any temp files on exception
+        for f in temp_files:
+            safe_remove_file(f)
+        raise
 
     return {
         "submission_id": submission_id,
@@ -1259,21 +1294,23 @@ async def handle_photo(message: Message, state: FSMContext, bot: Any = None) -> 
 
     media_group_id = message.media_group_id
     if media_group_id:
+        user_id = message.from_user.id if message.from_user else 0
+        key = _media_group_key(user_id, media_group_id)
         # Buffer album photos and preserve the active exam_id
-        if media_group_id not in _MEDIA_GROUP_BUFFER:
-            _MEDIA_GROUP_BUFFER[media_group_id] = []
+        if key not in _MEDIA_GROUP_BUFFER:
+            _MEDIA_GROUP_BUFFER[key] = []
             data = await state.get_data()
-            _MEDIA_GROUP_EXAM_IDS[media_group_id] = (
+            _MEDIA_GROUP_EXAM_IDS[key] = (
                 data.get("active_exam_id") or data.get("scan_exam_id")
             )
             loop = asyncio.get_running_loop()
-            _MEDIA_GROUP_TIMERS[media_group_id] = loop.call_later(
+            _MEDIA_GROUP_TIMERS[key] = loop.call_later(
                 _MEDIA_GROUP_FLUSH_DELAY,
-                lambda mgid=media_group_id: asyncio.create_task(
-                    _flush_media_group(mgid, bot)
+                lambda mgid=media_group_id, uid=user_id: asyncio.create_task(
+                    _flush_media_group(uid, mgid, bot)
                 ),
             )
-        _MEDIA_GROUP_BUFFER[media_group_id].append(message)
+        _MEDIA_GROUP_BUFFER[key].append(message)
     else:
         # _process_single_photo already converts pipeline failures into a
         # friendly message; this guard keeps polling alive on anything else.

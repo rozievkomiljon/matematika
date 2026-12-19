@@ -146,14 +146,14 @@ def test_lock1_variant_bubbles_and_lock2_external_header_crop():
     cv2.circle(canvas, (cx, cy), r, (25, 25, 25), -1)
     assert detect_variant_bubbles(canvas, tm) == "2"
 
-    # External header crop returns valid JPEG of top ~18%
+    # External header crop returns valid JPEG of top ~45% (updated default)
     bmb = np.full((1600, 1200, 3), 245, dtype=np.uint8)
     cv2.putText(bmb, "Variant: 2", (850, 120), cv2.FONT_HERSHEY_SIMPLEX, 1.4, (0, 0, 0), 3)
     crop_bytes = crop_external_header_variant(bmb)
     assert crop_bytes is not None and crop_bytes[:3] == b"\xff\xd8\xff"
     decoded = cv2.imdecode(np.frombuffer(crop_bytes, np.uint8), cv2.IMREAD_COLOR)
     assert decoded is not None
-    assert decoded.shape[0] <= 320
+    assert decoded.shape[0] <= 750  # 1600 * 0.45 = 720, plus resize margin
 
 
 def test_bot_v1_v2_swap_warning_and_1tap_toggle(monkeypatch):

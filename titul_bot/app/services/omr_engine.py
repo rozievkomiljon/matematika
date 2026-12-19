@@ -1307,9 +1307,13 @@ def crop_header_variant_box(warped_bgr: np.ndarray) -> bytes | None:
 
 
 def crop_external_header_variant(
-    image_bgr: np.ndarray, *, top_ratio: float = 0.18
+    image_bgr: np.ndarray, *, top_ratio: float = 0.45
 ) -> bytes | None:
-    """Lock 2: top header strip crop for external/BMB Variant & Name OCR."""
+    """Lock 2: top header strip crop for external/BMB Variant & Name OCR.
+
+    Increased default top_ratio from 0.18 to 0.45 to ensure the
+    "ISM VA FAMILIYA" row is captured on all BMB layout variations.
+    """
     if image_bgr is None or image_bgr.size == 0:
         return None
     h, w = image_bgr.shape[:2]
