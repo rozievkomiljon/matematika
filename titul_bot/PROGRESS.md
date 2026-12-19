@@ -173,6 +173,8 @@ Matematika imtihonlarining dinamik A4 titul varaqlarini PDF ko'rinishida yaratis
   - **24h `initData` Expiry & Mini App UX (`app/api/main.py`, `app/webapp/index.html`)**: fixed critical `str(ValueError)` bug that masked `"expired"`/`"future"` errors as `"invalid"`, enforced required `auth_date`, switched to dynamic `getInitData()`, and implemented Uzbek 401 session-expired screen (`"Sessiya muddati tugadi. Ilovani yopib, botdan qayta oching"`) with re-init/close actions and camera cleanup.
   - **DB Parity (`app/db/session.py`)**: verified `telegram_file_id` and recent columns in `ensure_schema_columns`; added idempotent `CREATE INDEX IF NOT EXISTS` for `ix_exams_group_id` and `ix_students_telegram_user_id` on legacy DBs. (Note: `alembic` is not installed or configured in this repo.)
   - **Testlar (`tests/test_hardening_audit.py`)**: 9 ta yangi maqsadli regressiya testi qo'shildi.
+- **500-Student Stress & Performance Optimization**:
+  - `app/services/math_grader.py`: added bounded `@lru_cache(maxsize=4096)` + fast exact/numeric short-circuit (strictly preserving invalid-token rejection), eliminating redundant SymPy re-parsing across `grade_submission` → `compute_rasch_1pl` → `export_exam_excel` (100 students: `43.39s` → `3.92s`, 500 students: `15.66s`, Py peak `30.4 MB`).
 
 ## Jarayonda
 - 3-bosqich: to'liq `pytest` (0 xato, 0 warning), GitHub (`feat/titul-bot-analytics-and-hardening`) ga push va `/opt/titul_bot` VPS deploy.

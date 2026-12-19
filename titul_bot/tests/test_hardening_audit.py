@@ -482,3 +482,21 @@ async def test_legacy_migration_adds_telegram_file_id_and_indexes(tmp_path):
             assert rows == 0
     finally:
         await eng.dispose()
+
+
+def test_math_grader_fast_path_and_lru_cache_rejects_invalid_strings():
+    from app.services.math_grader import _are_math_equivalent_cached, are_math_equivalent
+
+    _are_math_equivalent_cached.cache_clear()
+    assert are_math_equivalent("36", "36") is True
+    assert are_math_equivalent("36/2", "36/2") is True
+    assert are_math_equivalent("1/2", "0,5") is True
+    assert are_math_equivalent("10", "11") is False
+    # Identical syntax-invalid tokens must NOT short-circuit to True
+    assert are_math_equivalent("???", "???") is False
+    assert are_math_equivalent("(((", "(((") is False
+    # Second identical lookup must hit the bounded LRU cache
+    assert are_math_equivalent("1/2", "0,5") is True
+    info = _are_math_equivalent_cached.cache_info()
+    assert info.hits >= 1
+    assert info.maxsize == 4096
