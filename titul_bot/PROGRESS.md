@@ -180,12 +180,17 @@ Matematika imtihonlarining dinamik A4 titul varaqlarini PDF ko'rinishida yaratis
   - **30/45 rejim, batch Rasch & dublikat himoyasi (`app/bot/handlers/scan.py`, `app/bot/result_format.py`, `app/services/roster_matcher.py`)**: `_get_exam_save_lock(exam_id)` (albom/ketma-ket yuklashda race condition'siz dublikat nazorati), `_compute_exam_rasch_for_summary()` (albom/PDF yakunida butun guruh kesimida Rasch qayta hisoblash), `⏳ N/M tekshirildi...` progress matni va `"Noma'lum"` ismni `roster_matcher` da begona o'quvchiga ulamaslik himoyasi + aniq qo'lda tuzatish prompti.
   - **2 ta asosiy eksport tugmasi (`app/bot/handlers/export.py`, `app/bot/keyboards.py`)**: `📊 Excel yuklab olish` (`export:xlsx:<id>`) va `📄 PDF hisobot` (`export:pdf:<id>`) dashboard, batch summary, tahlil va natijalar ekranlariga qo'shildi (`TemporaryDirectory` + `BufferedInputFile`, Zero-Disk).
   - **Testlar (`tests/test_pdf_report_and_batch.py`)**: 30 va 45 savollik PDF (10, 21, 40 talaba), o'zbekcha shrift, batch Rasch qayta hisoblash, `Noma'lum` roster himoyasi, `cb_export_pdf` izolyatsiya va Zero-Disk testlari (7 ta yangi test).
+- **Auto Free-First OpenRouter Vision Router**:
+  - `app/services/free_model_router.py` va `app/config.py`: `GET https://openrouter.ai/api/v1/models` ni 6 soatga keshlab (`OCR_FREE_DISCOVERY_TTL_SEC=21600`), faqat `:free`, `prompt=0`, `completion=0` va `image -> text` modellarni filtrlaydi (decision/audio-only/guard/embed modellari chiqarib tashlanadi). Seed fallback: `nvidia/nemotron-3.5-super-vl:free`, `google/gemma-4-26b-a4b-it:free`, `particle-ai/particle-1:free`.
+  - Reyting: `vl` / `omni` / `vision` / `document` / `ocr` / `nemotron-3.5-super-vl` / `gemma-4` + `structured_outputs` + kontekst hajmi + jonli sog'liq (tezlik va xatolar); `429`/`5xx`/timeout/past sifatli javobda eksponensial cooldown (`60s -> 180s -> 600s`).
+  - `app/services/ocr_service.py`: OpenRouter'da `OCR_AUTO_FREE_ENABLED=true` bo'lsa top-5 sog'lom bepul model ketma-ket sinovdan o'tadi (`reasoning: {"effort": "none"}`, 400/422 da usiz 1 retry, `OCR_FREE_TIMEOUT_SEC=25`), qat'iy JSON/header/MCQ/open validatsiya qo'llanadi va barchasi yiqilgandagina DeepSeek (`OCR_PAID_FALLBACK_MODEL` / `OCR_MODEL`) oxirgi zaxira sifatida chaqiriladi; log: `OCR ok model=<id> tier=free|paid_fallback latency=<ms>ms`.
+  - `tests/test_free_model_router.py`: filter, reyting, 6 soatlik kesh, seed fallback, cooldown, `429`/bo'sh JSON/`reasoning` rad etilish failover, DeepSeek fallback va qat'iy validator testlari.
 
 ## Jarayonda
-- 3-bosqich: to'liq `pytest` (0 xato, 0 warning), GitHub (`feat/titul-bot-analytics-and-hardening`) ga push va `/opt/titul_bot` VPS deploy.
+- Auto Free-First Vision Router uchun GitHub push, `/opt/titul_bot` deploy va jonli OpenRouter smoke-test.
 
 ## Keyingi qadamlar
-- To'liq `pytest` natijasini yakunlash, GitHub ga push qilish va `/opt/titul_bot` (`titul-bot.service`) ni yangilab HTTP 200 OK / servis holatini tekshirish.
+- `titul_bot/` o'zgarishlarini `feat/titul-bot-analytics-and-hardening` ga push qilish, `/opt/titul_bot` ga `scp` orqali sinxronlash, `titul-bot.service` ni restart qilish va jonli rasm smoke-test natijasini tasdiqlash.
 
 ## Muhim qarorlar
 - Hybrid pipeline: MCQ javoblar deterministik CV bilan tasniflanadi, faqat `uncertain` qatorlar Vision OCR ga yuboriladi; ochiq javoblar `has_ink` bilan filtrlanib, 4 talik region crop batch'larda o'qiladi (to'liq sahifa OCR ishlatilmaydi).

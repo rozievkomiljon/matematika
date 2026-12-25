@@ -12,10 +12,14 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextvars
 import json
 import logging
 import re
-from typing import Any, Callable, Coroutine, Protocol, runtime_checkable
+import time
+from collections.abc import Callable, Coroutine
+from contextlib import contextmanager
+from typing import Any, Protocol, runtime_checkable
 
 import cv2
 import httpx
@@ -23,6 +27,11 @@ import numpy as np
 
 from app.config import settings
 from app.db.models import parse_variant_label
+from app.services.free_model_router import (
+    FreeVisionModelRouter,
+    get_free_model_router,
+    is_openrouter_base_url,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -336,11 +345,11 @@ def _describe_expected_questions(
 
     ak = answer_key or {}
     if isinstance(ak, dict):
-        for q in (ak.get("closed") or {}).keys():
+        for q in ak.get("closed") or {}:
             qs = str(q)
             if qs not in closed_map:
                 closed_map[qs] = "A-F"
-        for q in (ak.get("open") or {}).keys():
+        for q in ak.get("open") or {}:
             qs = str(q)
             if qs not in open_labels:
                 open_labels.append(qs)
@@ -363,7 +372,7 @@ def _prepare_high_detail_jpeg_b64(image_bytes: bytes) -> str:
         scale = 2000.0 / float(max_edge)
         img = cv2.resize(
             img,
-            (max(1, int(round(w * scale))), max(1, int(round(h * scale)))),
+            (max(1, round(w * scale)), max(1, round(h * scale))),
             interpolation=cv2.INTER_AREA,
         )
     ok, buf = cv2.imencode(".jpg", img, [int(cv2.IMWRITE_JPEG_QUALITY), 90])
@@ -480,6 +489,150 @@ class _EmptyOCRResponseError(Exception):
     """Internal retryable signal when Vision API returns empty/blank JSON."""
 
 
+class _InvalidOCRQualityError(Exception):
+    """Raised when a Vision OCR response fails strict JSON or quality validation."""
+
+
+_PARSE_SENTINEL: dict[str, Any] = {"__ocr_parse_failed__": True}
+_VALID_MCQ_LETTERS: frozenset[str] = frozenset({"A", "B", "C", "D", "E", "F"})
+_ocr_validator_ctx: contextvars.ContextVar[Callable[[dict], bool] | None] = (
+    contextvars.ContextVar("_ocr_validator_ctx", default=None)
+)
+
+
+@contextmanager
+def _ocr_validator_scope(validator: Callable[[dict], bool] | None):
+    """Attach a strict response validator across ``_vision_json`` calls without
+    changing method signatures (keeps test mocks/subclasses compatible)."""
+    token = _ocr_validator_ctx.set(validator)
+    try:
+        yield
+    finally:
+        _ocr_validator_ctx.reset(token)
+
+
+async def _post_chat_with_compat(
+    client: httpx.AsyncClient,
+    url: str,
+    headers: dict[str, str],
+    payload: dict[str, Any],
+) -> httpx.Response:
+    """POST ``/chat/completions``, retrying once without ``reasoning`` or
+    ``response_format`` when a provider rejects them with HTTP 400/422."""
+    resp = await client.post(url, headers=headers, json=payload)
+    if resp.status_code not in (400, 422):
+        return resp
+
+    cur_payload = dict(payload)
+    body_lower = ""
+    try:
+        body_lower = (resp.text or "").lower()
+    except Exception:  # noqa: BLE001
+        body_lower = ""
+
+    if "reasoning" in cur_payload and (
+        "reasoning" in body_lower
+        or "effort" in body_lower
+        or ("response_format" not in body_lower and "json_object" not in body_lower)
+    ):
+        cur_payload = {k: v for k, v in cur_payload.items() if k != "reasoning"}
+        resp = await client.post(url, headers=headers, json=cur_payload)
+        if resp.status_code not in (400, 422):
+            return resp
+
+    if "response_format" in cur_payload:
+        cur_payload = {k: v for k, v in cur_payload.items() if k != "response_format"}
+        resp = await client.post(url, headers=headers, json=cur_payload)
+        if resp.status_code not in (400, 422):
+            return resp
+
+    if "reasoning" in cur_payload:
+        cur_payload = {k: v for k, v in cur_payload.items() if k != "reasoning"}
+        resp = await client.post(url, headers=headers, json=cur_payload)
+    return resp
+
+
+def _parse_json_strict(text: str) -> dict:
+    """Parse a JSON object strictly; raise ``_InvalidOCRQualityError`` if unparseable."""
+    parsed = _parse_json_safe(text, _PARSE_SENTINEL)
+    if parsed is _PARSE_SENTINEL or not isinstance(parsed, dict) or not parsed:
+        raise _InvalidOCRQualityError("Vision OCR returned unparseable or non-object JSON")
+    return parsed
+
+
+def _is_valid_header_result(payload: dict) -> bool:
+    """Require a non-empty, non-placeholder student name on header OCR."""
+    if not isinstance(payload, dict):
+        return False
+    return normalize_ocr_student_name(payload.get("student_name"), fallback="") != ""
+
+
+def _is_valid_header_variant_result(payload: dict) -> bool:
+    """Require a dict containing a ``variant`` key with null or parseable value."""
+    if not isinstance(payload, dict) or "variant" not in payload:
+        return False
+    raw = payload.get("variant")
+    if raw is None or str(raw).strip().lower() in ("", "null", "none"):
+        return True
+    return parse_variant_label(raw) is not None
+
+
+def _make_closed_validator(expected_keys: list[str]) -> Callable[[dict], bool]:
+    """Build strict validator requiring meaningful MCQ letter extractions."""
+    if not expected_keys:
+        return lambda payload: isinstance(payload, dict)
+
+    min_valid = 1 if len(expected_keys) < 10 else max(3, int(len(expected_keys) * 0.25))
+
+    def _validate(payload: dict) -> bool:
+        if not isinstance(payload, dict):
+            return False
+        norm = _normalize_closed_answers(payload, expected_keys)
+        valid_count = sum(
+            1
+            for entry in norm.values()
+            if (entry.get("selected") or "").strip().upper() in _VALID_MCQ_LETTERS
+        )
+        return valid_count >= min_valid
+
+    return _validate
+
+
+def _make_open_validator(open_labels: list[str]) -> Callable[[dict], bool]:
+    """Build strict validator requiring at least one non-empty open answer."""
+    if not open_labels:
+        return lambda payload: isinstance(payload, dict)
+
+    def _validate(payload: dict) -> bool:
+        if not isinstance(payload, dict):
+            return False
+        norm = _normalize_open_answers(payload, open_labels)
+        return any(str(entry.get("value") or "").strip() != "" for entry in norm.values())
+
+    return _validate
+
+
+def _make_full_sheet_validator(
+    closed_map: dict[str, str], open_labels: list[str]
+) -> Callable[[dict], bool]:
+    """Build strict validator for single-call full-sheet OCR."""
+    closed_ok_fn = _make_closed_validator(list(closed_map.keys()))
+    open_ok_fn = _make_open_validator(open_labels)
+
+    def _validate(payload: dict) -> bool:
+        if not isinstance(payload, dict):
+            return False
+        if not _is_valid_header_result(payload):
+            return False
+        if closed_map:
+            return closed_ok_fn(payload)
+        if open_labels:
+            return open_ok_fn(payload)
+        return True
+
+    return _validate
+
+
 def _is_empty_vision_content(raw_content: Any) -> bool:
     """Return True when Vision response text is genuinely empty or empty JSON ``{}``."""
     if raw_content is None:
@@ -547,6 +700,9 @@ class OpenAICompatibleVisionOCR:
         fallback_base_url: str | None = None,
         fallback_api_key: str | None = None,
         fallback_model: str | None = None,
+        paid_fallback_model: str | None = None,
+        auto_free: bool | None = None,
+        router: FreeVisionModelRouter | None = None,
     ):
         self.api_base_url = (api_base_url or settings.OCR_API_BASE_URL).rstrip("/")
         self.api_key = api_key if api_key is not None else settings.OCR_API_KEY
@@ -559,6 +715,24 @@ class OpenAICompatibleVisionOCR:
         )
         self.fallback_model = (
             fallback_model if fallback_model is not None else settings.OCR_FALLBACK_MODEL
+        )
+        self.paid_fallback_model = (
+            (
+                paid_fallback_model
+                if paid_fallback_model is not None
+                else settings.OCR_PAID_FALLBACK_MODEL
+            )
+            or self.model
+        ).strip()
+        self._auto_free = auto_free
+        self._router = router
+
+    def _should_use_auto_free(self) -> bool:
+        """Enable Auto Free-First routing on OpenRouter unless explicitly overridden."""
+        if self._auto_free is not None:
+            return bool(self._auto_free)
+        return bool(
+            settings.OCR_AUTO_FREE_ENABLED and is_openrouter_base_url(self.api_base_url)
         )
 
     async def extract_name_and_open_answers(
@@ -575,12 +749,13 @@ class OpenAICompatibleVisionOCR:
             "Return ONLY strict JSON: {\"student_name\": \"...\", \"name_confidence\": 0.0-1.0}. "
             "If unreadable, use \"\" and confidence 0.0."
         )
-        name_result = await self._vision_json(
-            name_b64,
-            name_prompt,
-            {"student_name": "", "name_confidence": 0.0},
-            max_tokens=256,
-        )
+        with _ocr_validator_scope(_is_valid_header_result):
+            name_result = await self._vision_json(
+                name_b64,
+                name_prompt,
+                {"student_name": "", "name_confidence": 0.0},
+                max_tokens=256,
+            )
 
         # --- Open answers grid ---------------------------------------------
         open_answers: dict[str, dict] = {}
@@ -595,9 +770,10 @@ class OpenAICompatibleVisionOCR:
                 "If a box is empty, use {\"value\": \"\", \"confidence\": 0.0}. "
                 "If unreadable, use {\"value\": \"\", \"confidence\": 0.0}."
             )
-            grid_result = await self._vision_json(
-                grid_b64, grid_prompt, {"open_answers": {}}, max_tokens=4096
-            )
+            with _ocr_validator_scope(_make_open_validator(open_labels)):
+                grid_result = await self._vision_json(
+                    grid_b64, grid_prompt, {"open_answers": {}}, max_tokens=4096
+                )
             raw_open = grid_result.get("open_answers", {}) or {}
             for label in open_labels:
                 entry = raw_open.get(label, {}) or {}
@@ -638,13 +814,14 @@ class OpenAICompatibleVisionOCR:
             "'1-variant', '2-variant'). "
             'Return ONLY strict JSON: {"variant": "1"|"2"|"3"|"4"|null, "confidence": 0.0-1.0}.'
         )
-        res = await self._vision_json(
-            crop_b64,
-            prompt,
-            {"variant": None, "confidence": 0.0},
-            mime_type="image/jpeg",
-            max_tokens=256,
-        )
+        with _ocr_validator_scope(_is_valid_header_variant_result):
+            res = await self._vision_json(
+                crop_b64,
+                prompt,
+                {"variant": None, "confidence": 0.0},
+                mime_type="image/jpeg",
+                max_tokens=256,
+            )
         parsed = parse_variant_label(res.get("variant"))
         if parsed is None:
             return None, 0.0
@@ -706,13 +883,14 @@ class OpenAICompatibleVisionOCR:
         )
         if header_bytes:
             header_b64 = base64.b64encode(header_bytes).decode("ascii")
-            header_res = await self._vision_json(
-                header_b64,
-                header_prompt,
-                header_res,
-                mime_type="image/jpeg",
-                max_tokens=256,
-            )
+            with _ocr_validator_scope(_is_valid_header_result):
+                header_res = await self._vision_json(
+                    header_b64,
+                    header_prompt,
+                    header_res,
+                    mime_type="image/jpeg",
+                    max_tokens=256,
+                )
 
         # Fallback retry if student_name is empty (e.g., unusual top desk margin)
         if not str(header_res.get("student_name") or "").strip() and image_bgr is not None:
@@ -721,13 +899,14 @@ class OpenAICompatibleVisionOCR:
             wider_bytes = crop_external_header_variant(image_bgr, top_ratio=0.46)
             if wider_bytes:
                 wider_b64 = base64.b64encode(wider_bytes).decode("ascii")
-                retry_res = await self._vision_json(
-                    wider_b64,
-                    header_prompt,
-                    dict(header_res),
-                    mime_type="image/jpeg",
-                    max_tokens=256,
-                )
+                with _ocr_validator_scope(_is_valid_header_result):
+                    retry_res = await self._vision_json(
+                        wider_b64,
+                        header_prompt,
+                        dict(header_res),
+                        mime_type="image/jpeg",
+                        max_tokens=256,
+                    )
                 if str(retry_res.get("student_name") or "").strip():
                     header_res["student_name"] = retry_res["student_name"]
                     header_res["name_confidence"] = retry_res.get("name_confidence", 0.8)
@@ -757,12 +936,13 @@ class OpenAICompatibleVisionOCR:
                 "Return ONLY compact flat JSON mapping each question number to its letter: "
                 f'{{"1":"A","2":"B",...,"{last_q}":"{last_opt}"}}.'
             )
-            mcq_res = await self._vision_json_multi(
-                images_b64=[left_b64, right_b64],
-                prompt=mcq_prompt,
-                fallback={},
-                max_tokens=4096,
-            )
+            with _ocr_validator_scope(_make_closed_validator(closed_keys)):
+                mcq_res = await self._vision_json_multi(
+                    images_b64=[left_b64, right_b64],
+                    prompt=mcq_prompt,
+                    fallback={},
+                    max_tokens=4096,
+                )
 
         # --- Pass 3: Open-ended crop (SKIP completely when exam has no open Qs) ---
         open_res: dict[str, Any] = {}
@@ -780,13 +960,14 @@ class OpenAICompatibleVisionOCR:
                 'If a box is empty, use {"value": "", "confidence": 0.0}.\n'
                 'Return ONLY strict JSON: {"open_answers": {"36a": {"value": "...", "confidence": 0.0-1.0}, ...}}.'
             )
-            open_res = await self._vision_json(
-                open_b64,
-                open_prompt,
-                {"open_answers": {}},
-                mime_type="image/jpeg",
-                max_tokens=4096,
-            )
+            with _ocr_validator_scope(_make_open_validator(open_labels)):
+                open_res = await self._vision_json(
+                    open_b64,
+                    open_prompt,
+                    {"open_answers": {}},
+                    mime_type="image/jpeg",
+                    max_tokens=4096,
+                )
 
         # --- Normalize & merge ----------------------------------------------
         closed_answers = _normalize_closed_answers(mcq_res, closed_map)
@@ -869,13 +1050,14 @@ class OpenAICompatibleVisionOCR:
             "closed_answers": {},
             "open_answers": {},
         }
-        raw = await self._vision_json(
-            img_b64,
-            prompt,
-            fallback,
-            mime_type="image/jpeg",
-            max_tokens=4096,
-        )
+        with _ocr_validator_scope(_make_full_sheet_validator(closed_map, open_labels)):
+            raw = await self._vision_json(
+                img_b64,
+                prompt,
+                fallback,
+                mime_type="image/jpeg",
+                max_tokens=4096,
+            )
 
         closed_answers = _normalize_closed_answers(raw, closed_map)
         open_answers = _normalize_open_answers(raw, open_labels)
@@ -1037,12 +1219,13 @@ class OpenAICompatibleVisionOCR:
             )
 
             try:
-                result = await self._vision_json_multi(
-                    images_b64=[c for c, _ in valid_crops],
-                    prompt=prompt,
-                    fallback={"open_answers": {}},
-                    max_tokens=4096,
-                )
+                with _ocr_validator_scope(_make_open_validator([lbl for _, lbl in valid_crops])):
+                    result = await self._vision_json_multi(
+                        images_b64=[c for c, _ in valid_crops],
+                        prompt=prompt,
+                        fallback={"open_answers": {}},
+                        max_tokens=4096,
+                    )
                 raw_open = result.get("open_answers", {}) or {}
                 for label in labels:
                     entry = raw_open.get(label, {}) or {}
@@ -1063,7 +1246,7 @@ class OpenAICompatibleVisionOCR:
                             "confidence": conf,
                             "status": "filled",
                         }
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001
                 logger.warning("Batched OCR failed for labels %s: %s", labels, exc)
                 for label in labels:
                     if label not in all_answers:
@@ -1093,12 +1276,13 @@ class OpenAICompatibleVisionOCR:
                 f"Labels in order: {json.dumps(chunk_labels)}."
             )
             try:
-                retry_res = await self._vision_json_multi(
-                    images_b64=[b64 for _, b64 in chunk],
-                    prompt=retry_prompt,
-                    fallback={"open_answers": {}},
-                    max_tokens=2048,
-                )
+                with _ocr_validator_scope(_make_open_validator(chunk_labels)):
+                    retry_res = await self._vision_json_multi(
+                        images_b64=[b64 for _, b64 in chunk],
+                        prompt=retry_prompt,
+                        fallback={"open_answers": {}},
+                        max_tokens=2048,
+                    )
                 raw_retry = retry_res.get("open_answers", {}) or {}
                 for lbl in chunk_labels:
                     entry = raw_retry.get(lbl, {}) or {}
@@ -1116,7 +1300,7 @@ class OpenAICompatibleVisionOCR:
                             "confidence": conf,
                             "status": "filled" if conf >= 0.75 else "low_confidence",
                         }
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001
                 logger.warning(
                     "Second-pass zoom OCR failed for labels %s: %s", chunk_labels, exc
                 )
@@ -1133,6 +1317,9 @@ class OpenAICompatibleVisionOCR:
         prompt: str,
         fallback: dict,
         max_tokens: int = 4096,
+        timeout: float | None = None,
+        disable_reasoning: bool = False,
+        strict_json: bool = False,
     ) -> dict:
         """POST a multi-image Vision request to one OpenAI-compatible endpoint."""
         url = f"{base_url.rstrip('/')}/chat/completions"
@@ -1157,22 +1344,148 @@ class OpenAICompatibleVisionOCR:
             "temperature": 0,
             "max_tokens": max_tokens,
         }
+        if disable_reasoning:
+            payload["reasoning"] = {"effort": "none"}
 
-        async with httpx.AsyncClient(
-            timeout=settings.OCR_TIMEOUT_SECONDS
-        ) as client:
-            resp = await client.post(url, headers=headers, json=payload)
-            if resp.status_code in (400, 422):
-                payload_no_rf = {
-                    k: v for k, v in payload.items() if k != "response_format"
-                }
-                resp = await client.post(url, headers=headers, json=payload_no_rf)
+        req_timeout = (
+            float(timeout) if timeout is not None else float(settings.OCR_TIMEOUT_SECONDS)
+        )
+        async with httpx.AsyncClient(timeout=req_timeout) as client:
+            resp = await _post_chat_with_compat(client, url, headers, payload)
         resp.raise_for_status()
         data = resp.json()
         message_content = data["choices"][0]["message"]["content"]
         if _is_empty_vision_content(message_content):
             raise _EmptyOCRResponseError("Vision OCR returned empty JSON response")
+        if strict_json:
+            return _parse_json_strict(message_content)
         return _parse_json_safe(message_content, fallback)
+
+    async def _call_auto_free_then_paid(
+        self,
+        call_fn: Callable[[str, str, str, float, bool, bool], Coroutine[Any, Any, dict]],
+        fallback: dict,
+        *,
+        label: str = "Vision OCR",
+        validator: Callable[[dict], bool] | None = None,
+    ) -> dict:
+        """Try top healthy free OpenRouter vision models sequentially; call paid
+        DeepSeek fallback ONLY if every free model fails or yields poor/empty JSON."""
+        router = self._router or get_free_model_router()
+        candidates = await router.get_candidates(limit=settings.OCR_FREE_MAX_CANDIDATES)
+        last_exc: Exception | None = None
+
+        for model_id in candidates:
+            t0 = time.perf_counter()
+            try:
+                result = await call_fn(
+                    self.api_base_url,
+                    self.api_key,
+                    model_id,
+                    float(settings.OCR_FREE_TIMEOUT_SEC),
+                    True,  # reasoning: {"effort": "none"} (retried once without on 400/422)
+                    True,  # strict JSON validation
+                )
+                if validator is not None and not validator(result):
+                    raise _InvalidOCRQualityError(
+                        f"Low-quality or empty OCR output from {model_id}"
+                    )
+                latency_ms = int((time.perf_counter() - t0) * 1000)
+                router.record_success(model_id, latency_ms)
+                logger.info(
+                    "OCR ok model=%s tier=free latency=%dms",
+                    model_id,
+                    latency_ms,
+                )
+                return result
+            except Exception as exc:  # noqa: BLE001
+                latency_ms = int((time.perf_counter() - t0) * 1000)
+                status_code = (
+                    exc.response.status_code
+                    if isinstance(exc, httpx.HTTPStatusError)
+                    else None
+                )
+                reason = self._format_ocr_error(exc)
+                cooldown = router.record_failure(
+                    model_id,
+                    status_code=status_code,
+                    reason=reason,
+                )
+                logger.warning(
+                    "OCR free model failed model=%s tier=free reason=%s cooldown=%.0fs latency=%dms",
+                    model_id,
+                    reason,
+                    cooldown,
+                    latency_ms,
+                )
+                last_exc = exc
+
+        # Strict last-resort paid fallback (DeepSeek / OCR_PAID_FALLBACK_MODEL)
+        paid_model = self.paid_fallback_model
+        t0 = time.perf_counter()
+        try:
+            result = await call_fn(
+                self.api_base_url,
+                self.api_key,
+                paid_model,
+                float(settings.OCR_TIMEOUT_SECONDS),
+                False,
+                False,
+            )
+            latency_ms = int((time.perf_counter() - t0) * 1000)
+            logger.info(
+                "OCR ok model=%s tier=paid_fallback latency=%dms",
+                paid_model,
+                latency_ms,
+            )
+            return result
+        except Exception as paid_exc:  # noqa: BLE001
+            paid_msg = self._format_ocr_error(paid_exc)
+            logger.error(
+                "Paid fallback %s failed (%s, model=%s): %s",
+                label,
+                self.api_base_url,
+                paid_model,
+                paid_msg,
+            )
+            has_explicit_fb = bool(
+                self.fallback_base_url or self.fallback_model or self.fallback_api_key
+            )
+            if has_explicit_fb:
+                fb_url = self.fallback_base_url or self.api_base_url
+                fb_key = self.fallback_api_key or self.api_key
+                fb_model = self.fallback_model or paid_model
+                t1 = time.perf_counter()
+                try:
+                    fb_res = await call_fn(
+                        fb_url,
+                        fb_key,
+                        fb_model,
+                        float(settings.OCR_TIMEOUT_SECONDS),
+                        False,
+                        False,
+                    )
+                    latency_ms = int((time.perf_counter() - t1) * 1000)
+                    logger.info(
+                        "OCR ok model=%s tier=paid_fallback latency=%dms",
+                        fb_model,
+                        latency_ms,
+                    )
+                    return fb_res
+                except Exception as fb_exc:
+                    fb_msg = self._format_ocr_error(fb_exc)
+                    logger.error(
+                        "Explicit fallback %s failed (%s, model=%s): %s",
+                        label,
+                        fb_url,
+                        fb_model,
+                        fb_msg,
+                    )
+                    raise RuntimeError(fb_msg) from fb_exc
+
+            if isinstance(paid_exc, _EmptyOCRResponseError):
+                return dict(fallback)
+            raise RuntimeError(paid_msg) from (paid_exc or last_exc)
 
     @classmethod
     def _is_retryable_ocr_error(cls, exc: Exception) -> bool:
@@ -1263,7 +1576,29 @@ class OpenAICompatibleVisionOCR:
         fallback: dict,
         max_tokens: int = 4096,
     ) -> dict:
-        """Multi-image Vision call with primary -> fallback failover + 429/503/empty backoff."""
+        """Multi-image Vision call with Auto Free-First routing (or legacy fallback)."""
+        if self._should_use_auto_free():
+            active_validator = _ocr_validator_ctx.get()
+            return await self._call_auto_free_then_paid(
+                lambda base_url, api_key, model, timeout, disable_reasoning, strict_json: (
+                    self._post_vision_multi(
+                        base_url=base_url,
+                        api_key=api_key,
+                        model=model,
+                        images_b64=images_b64,
+                        prompt=prompt,
+                        fallback=fallback,
+                        max_tokens=max_tokens,
+                        timeout=timeout,
+                        disable_reasoning=disable_reasoning,
+                        strict_json=strict_json,
+                    )
+                ),
+                fallback,
+                label="multi-image Vision OCR",
+                validator=active_validator,
+            )
+
         return await self._call_with_backoff_and_fallback(
             lambda base_url, api_key, model: self._post_vision_multi(
                 base_url=base_url,
@@ -1290,6 +1625,9 @@ class OpenAICompatibleVisionOCR:
         mime_type: str,
         max_tokens: int,
         fallback: dict | None = None,
+        timeout: float | None = None,
+        disable_reasoning: bool = False,
+        strict_json: bool = False,
     ) -> dict:
         url = f"{base_url.rstrip('/')}/chat/completions"
         headers = {
@@ -1316,17 +1654,21 @@ class OpenAICompatibleVisionOCR:
             "temperature": 0,
             "max_tokens": max_tokens,
         }
-        async with httpx.AsyncClient(timeout=settings.OCR_TIMEOUT_SECONDS) as client:
-            resp = await client.post(url, headers=headers, json=payload)
-            if resp.status_code in (400, 422):
-                # Some OpenAI-compatible providers reject response_format; retry without it
-                payload_no_rf = {k: v for k, v in payload.items() if k != "response_format"}
-                resp = await client.post(url, headers=headers, json=payload_no_rf)
+        if disable_reasoning:
+            payload["reasoning"] = {"effort": "none"}
+
+        req_timeout = (
+            float(timeout) if timeout is not None else float(settings.OCR_TIMEOUT_SECONDS)
+        )
+        async with httpx.AsyncClient(timeout=req_timeout) as client:
+            resp = await _post_chat_with_compat(client, url, headers, payload)
         resp.raise_for_status()
         data = resp.json()
         content = data["choices"][0]["message"]["content"]
         if _is_empty_vision_content(content):
             raise _EmptyOCRResponseError("Vision OCR returned empty JSON response")
+        if strict_json:
+            return _parse_json_strict(content)
         return _parse_json_safe(content, fallback or {})
 
     @staticmethod
@@ -1355,7 +1697,30 @@ class OpenAICompatibleVisionOCR:
         mime_type: str = "image/png",
         max_tokens: int = 512,
     ) -> dict:
-        """Send one image + prompt to primary Vision API with fallback + 429/503/empty backoff."""
+        """Send one image + prompt using Auto Free-First routing (or legacy fallback)."""
+        if self._should_use_auto_free():
+            active_validator = _ocr_validator_ctx.get()
+            return await self._call_auto_free_then_paid(
+                lambda base_url, api_key, model, timeout, disable_reasoning, strict_json: (
+                    self._post_vision(
+                        base_url=base_url,
+                        api_key=api_key,
+                        model=model,
+                        image_b64=image_b64,
+                        prompt=prompt,
+                        mime_type=mime_type,
+                        max_tokens=max_tokens,
+                        fallback=fallback,
+                        timeout=timeout,
+                        disable_reasoning=disable_reasoning,
+                        strict_json=strict_json,
+                    )
+                ),
+                fallback,
+                label="Vision OCR",
+                validator=active_validator,
+            )
+
         return await self._call_with_backoff_and_fallback(
             lambda base_url, api_key, model: self._post_vision(
                 base_url=base_url,

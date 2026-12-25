@@ -44,6 +44,18 @@ class Settings(BaseSettings):
     # Per-request Vision OCR timeout (seconds); keeps polling responsive.
     OCR_TIMEOUT_SECONDS: float = 90.0
 
+    # Auto Free-First OpenRouter Vision Router (DeepSeek remains last-resort paid fallback)
+    OCR_AUTO_FREE_ENABLED: bool = True
+    OCR_FREE_DISCOVERY_TTL_SEC: int = 21600  # 6 hours
+    OCR_FREE_TIMEOUT_SEC: float = 25.0
+    OCR_FREE_MAX_CANDIDATES: int = 5
+    OCR_FREE_SEED_MODELS: str = (
+        "nvidia/nemotron-3.5-super-vl:free,"
+        "google/gemma-4-26b-a4b-it:free,"
+        "particle-ai/particle-1:free"
+    )
+    OCR_PAID_FALLBACK_MODEL: str = ""  # empty = fall back to OCR_MODEL (e.g. DeepSeek)
+
     # Database pool tuning (used for PostgreSQL/Neon; ignored for SQLite)
     DB_POOL_SIZE: int = 5
     DB_MAX_OVERFLOW: int = 10
