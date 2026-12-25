@@ -432,7 +432,7 @@ async def test_all_free_models_fail_or_return_invalid_triggers_deepseek_fallback
         if mid == "google/gemma-4-26b-a4b-it:free":
             return _ok_chat("not valid json {{{")  # unparseable
         if mid == "deepseek/deepseek-v4.1-flash-1017":
-            assert "reasoning" not in json
+            assert json.get("reasoning") == {"effort": "none"}
             return _ok_chat('{"student_name": "DeepSeek Backup", "name_confidence": 0.99}')
         raise AssertionError(f"Unexpected model: {mid}")
 
@@ -459,6 +459,50 @@ async def test_all_free_models_fail_or_return_invalid_triggers_deepseek_fallback
         "OCR ok model=deepseek/deepseek-v4.1-flash-1017 tier=paid_fallback latency=" in rec.message
         for rec in caplog.records
     )
+
+
+@pytest.mark.asyncio
+async def test_paid_fallback_sends_reasoning_none_and_retries_without_on_400(monkeypatch):
+    """Regression: paid DeepSeek fallback sends reasoning=none and retries once without on 400."""
+    paid_attempts: list[bool] = []
+
+    async def _fake_get(self, url, headers=None):
+        return httpx.Response(
+            200,
+            json={"data": [_model_entry("nvidia/nemotron-3.5-super-vl:free")]},
+            request=httpx.Request("GET", url),
+        )
+
+    async def _fake_post(self, url, headers=None, json=None):
+        mid = json["model"]
+        if mid == "nvidia/nemotron-3.5-super-vl:free":
+            return _fake_http_response(429, {"error": "rate_limit"})
+        if mid == "deepseek/deepseek-v4.1-flash-1017":
+            has_reasoning = "reasoning" in json
+            paid_attempts.append(has_reasoning)
+            if has_reasoning:
+                assert json["reasoning"] == {"effort": "none"}
+                return _fake_http_response(
+                    400,
+                    {"error": {"message": "reasoning not supported"}},
+                    text="reasoning not supported",
+                )
+            return _ok_chat('{"1": "A", "2": "B", "3": "C"}')
+        raise AssertionError(f"Unexpected model: {mid}")
+
+    monkeypatch.setattr(httpx.AsyncClient, "get", _fake_get)
+    monkeypatch.setattr(httpx.AsyncClient, "post", _fake_post)
+
+    router = FreeVisionModelRouter(models_url="https://openrouter.ai/api/v1/models")
+    provider = OpenAICompatibleVisionOCR(
+        api_base_url="https://openrouter.ai/api/v1",
+        api_key="sk-test",
+        model="deepseek/deepseek-v4.1-flash-1017",
+        router=router,
+    )
+    res = await provider._vision_json_multi(["img1", "img2"], "read mcq", {})
+    assert res == {"1": "A", "2": "B", "3": "C"}
+    assert paid_attempts == [True, False]
 
 
 def test_strict_ocr_validators():

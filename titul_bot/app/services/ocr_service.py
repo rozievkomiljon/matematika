@@ -1429,7 +1429,7 @@ class OpenAICompatibleVisionOCR:
                 self.api_key,
                 paid_model,
                 float(settings.OCR_TIMEOUT_SECONDS),
-                False,
+                True,  # reasoning: {"effort": "none"} (retried once without on 400/422)
                 False,
             )
             latency_ms = int((time.perf_counter() - t0) * 1000)
@@ -1462,7 +1462,7 @@ class OpenAICompatibleVisionOCR:
                         fb_key,
                         fb_model,
                         float(settings.OCR_TIMEOUT_SECONDS),
-                        False,
+                        True,  # reasoning: {"effort": "none"} (retried once without on 400/422)
                         False,
                     )
                     latency_ms = int((time.perf_counter() - t1) * 1000)
