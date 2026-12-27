@@ -185,6 +185,10 @@ Matematika imtihonlarining dinamik A4 titul varaqlarini PDF ko'rinishida yaratis
   - Reyting: `vl` / `omni` / `vision` / `document` / `ocr` / `nemotron-3.5-super-vl` / `gemma-4` + `structured_outputs` + kontekst hajmi + jonli sog'liq (tezlik va xatolar); `429`/`5xx`/timeout/past sifatli javobda eksponensial cooldown (`60s -> 180s -> 600s`).
   - `app/services/ocr_service.py`: OpenRouter'da `OCR_AUTO_FREE_ENABLED=true` bo'lsa top-5 sog'lom bepul model ketma-ket sinovdan o'tadi (`reasoning: {"effort": "none"}`, 400/422 da usiz 1 retry, `OCR_FREE_TIMEOUT_SEC=25`), qat'iy JSON/header/MCQ/open validatsiya qo'llanadi va barchasi yiqilgandagina DeepSeek (`OCR_PAID_FALLBACK_MODEL` / `OCR_MODEL`) oxirgi zaxira sifatida `reasoning: {"effort": "none"}` (400/422 da usiz 1 retry) bilan chaqiriladi; log: `OCR ok model=<id> tier=free|paid_fallback latency=<ms>ms`.
   - `tests/test_free_model_router.py`: filter, reyting, 6 soatlik kesh, seed fallback, cooldown, `429`/bo'sh JSON/`reasoning` rad etilish failover, DeepSeek fallback va qat'iy validator testlari.
+- **DeepSeek `v4.1-flash-1214` Upgrade, Timeout Cooldown & `/health` Router Diagnostics**:
+  - `app/config.py`, `.env.example`, `.env`, VPS `/opt/titul_bot/.env` va testlar: `OCR_MODEL` va `OCR_PAID_FALLBACK_MODEL` eng oxirgi `deepseek/deepseek-v4.1-flash-1214` ga o'tkazildi (`reasoning: {"effort": "none"}` saqlangan).
+  - `app/services/free_model_router.py` & `app/services/ocr_service.py`: request timeout (`httpx.TimeoutException`) bo'lgan bepul model darhol `180s` cooldown'ga o'tadi (`min_cooldown_sec`), shunda ommaviy skanerlashda qayta-qayta `25s` kutib qolmaydi.
+  - `app/bot/handlers/exam.py`: `/health` hisoboti Auto Free-First router holatini (`paid fallback`, topilgan bepul modellar soni, cooldown'dagilar soni) ham ko'rsatadi.
 
 ## Jarayonda
 - Auto Free-First Vision Router uchun GitHub push, `/opt/titul_bot` deploy va jonli OpenRouter smoke-test.

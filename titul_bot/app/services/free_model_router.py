@@ -426,17 +426,19 @@ class FreeVisionModelRouter:
         *,
         status_code: int | None = None,
         reason: str = "",
+        min_cooldown_sec: float = 0.0,
     ) -> float:
         """Record a failed or low-quality OCR response and apply exponential cooldown.
 
-        Cooldown steps: ``60s -> 180s -> 600s``.
+        Cooldown steps: ``60s -> 180s -> 600s`` (raised to ``min_cooldown_sec``
+        e.g. ``180s`` on hard request timeouts so hung models do not stall batches).
         """
         now = self._now()
         h = self._health.setdefault(model_id, ModelHealth())
         h.failures += 1
         h.consecutive_failures += 1
         step_idx = min(h.consecutive_failures - 1, len(COOLDOWN_STEPS_SEC) - 1)
-        cooldown_sec = COOLDOWN_STEPS_SEC[step_idx]
+        cooldown_sec = max(COOLDOWN_STEPS_SEC[step_idx], float(min_cooldown_sec or 0.0))
         h.cooldown_until = now + cooldown_sec
         h.last_error = (reason or "")[:200]
         h.last_status_code = status_code

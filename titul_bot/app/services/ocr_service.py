@@ -1406,10 +1406,14 @@ class OpenAICompatibleVisionOCR:
                     else None
                 )
                 reason = self._format_ocr_error(exc)
+                # Put timed-out models on a longer initial cooldown (180s) so a hung
+                # reasoning model does not repeatedly stall multi-sheet batches.
+                min_cd = 180.0 if isinstance(exc, httpx.TimeoutException) else 0.0
                 cooldown = router.record_failure(
                     model_id,
                     status_code=status_code,
                     reason=reason,
+                    min_cooldown_sec=min_cd,
                 )
                 logger.warning(
                     "OCR free model failed model=%s tier=free reason=%s cooldown=%.0fs latency=%dms",

@@ -54,7 +54,7 @@ class Settings(BaseSettings):
         "google/gemma-4-26b-a4b-it:free,"
         "particle-ai/particle-1:free"
     )
-    OCR_PAID_FALLBACK_MODEL: str = ""  # empty = fall back to OCR_MODEL (e.g. DeepSeek)
+    OCR_PAID_FALLBACK_MODEL: str = "deepseek/deepseek-v4.1-flash-1214"  # empty = fall back to OCR_MODEL
 
     # Database pool tuning (used for PostgreSQL/Neon; ignored for SQLite)
     DB_POOL_SIZE: int = 5

@@ -282,6 +282,15 @@ async def test_exponential_cooldown_60_180_600_and_reset_on_success(monkeypatch)
     assert router.is_in_cooldown("vendor/m1-vl:free") is False
     assert router.record_failure("vendor/m1-vl:free", status_code=429) == 60.0
 
+    # Timeout failure jumps straight to min_cooldown_sec=180s
+    router.record_success("vendor/m1-vl:free", latency_ms=500.0)
+    assert (
+        router.record_failure(
+            "vendor/m1-vl:free", reason="timeout", min_cooldown_sec=180.0
+        )
+        == 180.0
+    )
+
 
 @pytest.mark.asyncio
 async def test_first_free_model_success_skips_deepseek_and_logs_tier_free(monkeypatch, caplog):
@@ -318,7 +327,7 @@ async def test_first_free_model_success_skips_deepseek_and_logs_tier_free(monkey
     provider = OpenAICompatibleVisionOCR(
         api_base_url="https://openrouter.ai/api/v1",
         api_key="sk-test",
-        model="deepseek/deepseek-v4.1-flash-1017",
+        model="deepseek/deepseek-v4.1-flash-1214",
         router=router,
     )
     with caplog.at_level(logging.INFO, logger="app.services.ocr_service"):
@@ -326,7 +335,7 @@ async def test_first_free_model_success_skips_deepseek_and_logs_tier_free(monkey
 
     assert res["student_name"] == "Aliyev Vali"
     assert called_models == ["nvidia/nemotron-3.5-super-vl:free"]
-    assert "deepseek/deepseek-v4.1-flash-1017" not in called_models
+    assert "deepseek/deepseek-v4.1-flash-1214" not in called_models
     assert seen_payloads[0]["reasoning"] == {"effort": "none"}
     assert any(
         "OCR ok model=nvidia/nemotron-3.5-super-vl:free tier=free latency=" in rec.message
@@ -387,7 +396,7 @@ async def test_429_empty_json_and_reasoning_reject_failover_to_next_free_model(m
     provider = OpenAICompatibleVisionOCR(
         api_base_url="https://openrouter.ai/api/v1",
         api_key="sk-test",
-        model="deepseek/deepseek-v4.1-flash-1017",
+        model="deepseek/deepseek-v4.1-flash-1214",
         router=router,
     )
     res = await provider.extract_name_and_open_answers(b"img", None, [])
@@ -431,7 +440,7 @@ async def test_all_free_models_fail_or_return_invalid_triggers_deepseek_fallback
             return _ok_chat('{"student_name": "", "name_confidence": 0.0}')  # blank name
         if mid == "google/gemma-4-26b-a4b-it:free":
             return _ok_chat("not valid json {{{")  # unparseable
-        if mid == "deepseek/deepseek-v4.1-flash-1017":
+        if mid == "deepseek/deepseek-v4.1-flash-1214":
             assert json.get("reasoning") == {"effort": "none"}
             return _ok_chat('{"student_name": "DeepSeek Backup", "name_confidence": 0.99}')
         raise AssertionError(f"Unexpected model: {mid}")
@@ -443,7 +452,7 @@ async def test_all_free_models_fail_or_return_invalid_triggers_deepseek_fallback
     provider = OpenAICompatibleVisionOCR(
         api_base_url="https://openrouter.ai/api/v1",
         api_key="sk-test",
-        model="deepseek/deepseek-v4.1-flash-1017",
+        model="deepseek/deepseek-v4.1-flash-1214",
         router=router,
     )
     with caplog.at_level(logging.INFO, logger="app.services.ocr_service"):
@@ -453,10 +462,10 @@ async def test_all_free_models_fail_or_return_invalid_triggers_deepseek_fallback
     assert called_models == [
         "nvidia/nemotron-3.5-super-vl:free",
         "google/gemma-4-26b-a4b-it:free",
-        "deepseek/deepseek-v4.1-flash-1017",
+        "deepseek/deepseek-v4.1-flash-1214",
     ]
     assert any(
-        "OCR ok model=deepseek/deepseek-v4.1-flash-1017 tier=paid_fallback latency=" in rec.message
+        "OCR ok model=deepseek/deepseek-v4.1-flash-1214 tier=paid_fallback latency=" in rec.message
         for rec in caplog.records
     )
 
@@ -477,7 +486,7 @@ async def test_paid_fallback_sends_reasoning_none_and_retries_without_on_400(mon
         mid = json["model"]
         if mid == "nvidia/nemotron-3.5-super-vl:free":
             return _fake_http_response(429, {"error": "rate_limit"})
-        if mid == "deepseek/deepseek-v4.1-flash-1017":
+        if mid == "deepseek/deepseek-v4.1-flash-1214":
             has_reasoning = "reasoning" in json
             paid_attempts.append(has_reasoning)
             if has_reasoning:
@@ -497,7 +506,7 @@ async def test_paid_fallback_sends_reasoning_none_and_retries_without_on_400(mon
     provider = OpenAICompatibleVisionOCR(
         api_base_url="https://openrouter.ai/api/v1",
         api_key="sk-test",
-        model="deepseek/deepseek-v4.1-flash-1017",
+        model="deepseek/deepseek-v4.1-flash-1214",
         router=router,
     )
     res = await provider._vision_json_multi(["img1", "img2"], "read mcq", {})

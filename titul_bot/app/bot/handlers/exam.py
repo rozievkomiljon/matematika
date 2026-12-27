@@ -208,6 +208,23 @@ async def build_health_report() -> str:
     else:
         fallback_line = "o'chirilgan"
 
+    paid_fb_model = (settings.OCR_PAID_FALLBACK_MODEL or settings.OCR_MODEL).strip()
+    auto_free_line = (
+        f"yoqilgan | paid fallback: <code>{html.escape(paid_fb_model)}</code>"
+        if settings.OCR_AUTO_FREE_ENABLED
+        else "o'chirilgan"
+    )
+    if settings.OCR_AUTO_FREE_ENABLED:
+        from app.services.free_model_router import get_free_model_router
+
+        snap = get_free_model_router().get_status_snapshot()
+        discovered = snap.get("discovered_count", 0)
+        if discovered > 0:
+            cooling = sum(
+                1 for m in snap.get("top_models", []) if m.get("cooldown_remaining_sec", 0) > 0
+            )
+            auto_free_line += f" | bepul: <b>{discovered}</b> ta (cooldown: {cooling})"
+
     lines = [
         "🩺 <b>Tizim holati (/health)</b>",
         "",
@@ -219,6 +236,7 @@ async def build_health_report() -> str:
         f"• Asosiy: {html.escape(settings.OCR_API_BASE_URL)} | "
         f"model: <code>{html.escape(settings.OCR_MODEL)}</code> | "
         f"kalit: <code>{html.escape(mask_secret(settings.OCR_API_KEY))}</code>",
+        f"• Auto Free Router: {auto_free_line}",
         f"• Zaxira (fallback): {fallback_line}",
         "",
         f"💾 <b>Disk bandligi:</b> <b>{storage['mb']} MB</b> ({storage['files']} ta fayl)",
