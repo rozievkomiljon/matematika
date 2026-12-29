@@ -15,7 +15,8 @@ from __future__ import annotations
 
 import html
 import re
-from typing import Any, Iterable
+from collections.abc import Iterable
+from typing import Any
 
 MAX_CAPTION_LEN = 1020
 MAX_MESSAGE_LEN = 4090
@@ -287,6 +288,12 @@ def build_result_caption(
         lines.append(f"⚠️ Bo'sh: {compress_ranges(blank_qs)}")
     if suspicious_qs:
         lines.append(f"⚠️ Shubhali: {compress_ranges(suspicious_qs)}")
+    flagged = len(blank_qs) + len(suspicious_qs)
+    if flagged >= 3 or variant_undetected or not str(student_name or "").strip():
+        lines.append(
+            f"🚨 {flagged} ta javob shubhali/bo'sh — ball ishonchsiz bo'lishi mumkin. "
+            "✏️ Tahrirlash yoki 🔄 Qayta tekshirish bilan tekshiring."
+        )
     if not (wrong_only or blank_qs or suspicious_qs):
         lines.append("✨ Barcha javoblar to'g'ri.")
 
@@ -316,8 +323,7 @@ def build_batch_summary(
         if failed_pages:
             nums = compress_ranges([p for p, _ in failed_pages])
             return (
-                f"❌ Hech bir varaq tekshirilmadi.\n"
-                f"⚠️ O'qilmagan sahifalar: {nums}",
+                f"❌ Hech bir varaq tekshirilmadi.\n⚠️ O'qilmagan sahifalar: {nums}",
                 0,
             )
         return "❌ Hech bir varaq tekshirilmadi.", 0

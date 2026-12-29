@@ -522,7 +522,11 @@ def test_strict_ocr_validators():
 
     closed_20 = _make_closed_validator([str(i) for i in range(1, 21)])
     assert closed_20({"1": "A"}) is False  # too sparse for 20 questions
-    assert closed_20({str(i): "B" for i in range(1, 10)}) is True
+    # Accuracy-first gate: silently dropped rows (9/20) must FAIL so the router
+    # escalates to the paid model instead of grading missing rows as blank.
+    assert closed_20({str(i): "B" for i in range(1, 10)}) is False
+    assert closed_20({str(i): "B" for i in range(1, 18)}) is True  # >= 85% coverage
+    assert closed_20({str(i): "B" for i in range(1, 21)}) is True
     assert closed_20({str(i): "Z" for i in range(1, 21)}) is False  # invalid MCQ letters
 
     open_v = _make_open_validator(["36a", "36b"])

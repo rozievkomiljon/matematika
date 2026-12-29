@@ -33,7 +33,6 @@ from app.services.sheet_generator import (
     H_PX,
     MARKER_CENTERS,
     MARKER_SIZE_PX,
-    MARGIN_PX,
     W_PX,
     _aruco_array,
     _denorm_x,
@@ -389,7 +388,7 @@ def _detect_external_upside_down(image_bgr: np.ndarray) -> bool:
     top_wide_boxes = 0
     bottom_wide_boxes = 0
     for cnt in contours:
-        x, y, bw, bh = cv2.boundingRect(cnt)
+        _, y, bw, bh = cv2.boundingRect(cnt)
         if bw < w * 0.35 or bh < h * 0.015 or bh > h * 0.12:
             continue
         if bw / float(max(bh, 1)) < 4.0:
@@ -403,6 +402,62 @@ def _detect_external_upside_down(image_bgr: np.ndarray) -> bool:
     return bottom_wide_boxes > 0 and top_wide_boxes == 0
 
 
+def _detect_external_quarter_turn_deg(image_bgr: np.ndarray) -> int:
+    """Detect 90/270-degree rotated external (non-ArUco) sheets, else return 0.
+
+    Upright answer sheets are dominated by long horizontal table rules; a
+    quarter-turned sheet is dominated by long vertical rules. Once the vertical
+    dominance is established, the side (left/right) carrying the tall bordered
+    name/header box decides the direction: right -> 270 CW, left -> 90 CW.
+    Conservative: returns 0 when horizontal rules dominate or the header box is
+    ambiguous (present on both sides or absent), so upright sheets never flip.
+    """
+    if image_bgr is None or image_bgr.size == 0:
+        return 0
+    h0, w0 = image_bgr.shape[:2]
+    if h0 < 200 or w0 < 150:
+        return 0
+    scale = 900.0 / float(max(h0, w0))
+    if scale < 1.0:
+        small = cv2.resize(
+            image_bgr, (max(1, int(w0 * scale)), max(1, int(h0 * scale))),
+            interpolation=cv2.INTER_AREA,
+        )
+    else:
+        small = image_bgr
+    gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+    norm = normalize_illumination(gray)
+    ink = (norm < 170).astype(np.uint8) * 255
+    h, w = ink.shape[:2]
+
+    # Cue: the bordered name/header box is a WIDE rectangle when upright, so on a
+    # quarter-turned sheet it appears as a TALL rectangle confined to one side
+    # (left or right). Thin table border rules are excluded by the short-side
+    # minimum; upright sheets have no such tall side box and return 0.
+    contours, _ = cv2.findContours(ink, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
+    long_side = 0.30 * max(h, w)
+    short_min = 0.05 * max(h, w)
+    short_max = 0.14 * max(h, w)
+    left_boxes = 0
+    right_boxes = 0
+    for cnt in contours:
+        x, _, bw, bh = cv2.boundingRect(cnt)
+        if bh < long_side or not (short_min <= bw <= short_max):
+            continue
+        if bh / float(max(bw, 1)) < 3.5:
+            continue
+        cx = x + bw / 2.0
+        if cx < w * 0.30:
+            left_boxes += 1
+        elif cx > w * 0.70:
+            right_boxes += 1
+    if right_boxes > 0 and left_boxes == 0:
+        return 270
+    if left_boxes > 0 and right_boxes == 0:
+        return 90
+    return 0
+
+
 def detect_and_fix_orientation(
     image_bgr: np.ndarray,
     *,
@@ -412,8 +467,9 @@ def detect_and_fix_orientation(
 
     1. When 2+ ArUco corner markers decode, uses exact marker-ID geometry
        (supports 90/180/270 degree rotations).
-    2. Otherwise, when ``allow_external_heuristic=True``, checks the external
-       header-box position heuristic for 180-degree upside-down sheets.
+    2. Otherwise, when ``allow_external_heuristic=True``, first corrects
+       90/270-degree quarter turns via table-rule orientation + header-box side,
+       then checks the external header-box heuristic for 180-degree upside-down.
     """
     if image_bgr is None or image_bgr.size == 0:
         return image_bgr, 0
@@ -427,8 +483,15 @@ def detect_and_fix_orientation(
             return _rotate_image_cw(image_bgr, rot_deg), rot_deg
         return image_bgr, 0
 
-    if allow_external_heuristic and _detect_external_upside_down(image_bgr):
-        return cv2.rotate(image_bgr, cv2.ROTATE_180), 180
+    if allow_external_heuristic:
+        quarter = _detect_external_quarter_turn_deg(image_bgr)
+        if quarter:
+            image_bgr = _rotate_image_cw(image_bgr, quarter)
+            if _detect_external_upside_down(image_bgr):
+                return cv2.rotate(image_bgr, cv2.ROTATE_180), (quarter + 180) % 360
+            return image_bgr, quarter
+        if _detect_external_upside_down(image_bgr):
+            return cv2.rotate(image_bgr, cv2.ROTATE_180), 180
 
     return image_bgr, 0
 
@@ -533,13 +596,13 @@ def warp_document_fallback(image_bgr: np.ndarray) -> np.ndarray:
         bot_w = float(np.linalg.norm(best_quad[2] - best_quad[3]))
         left_h = float(np.linalg.norm(best_quad[3] - best_quad[0]))
         right_h = float(np.linalg.norm(best_quad[2] - best_quad[1]))
-        dst_w = max(200, int(round(max(top_w, bot_w))))
-        dst_h = max(200, int(round(max(left_h, right_h))))
+        dst_w = max(200, round(max(top_w, bot_w)))
+        dst_h = max(200, round(max(left_h, right_h)))
         max_edge = max(dst_w, dst_h)
         if max_edge > 2000:
             scale = 2000.0 / max_edge
-            dst_w = max(200, int(round(dst_w * scale)))
-            dst_h = max(200, int(round(dst_h * scale)))
+            dst_w = max(200, round(dst_w * scale))
+            dst_h = max(200, round(dst_h * scale))
 
         dst_pts = np.array(
             [[0, 0], [dst_w - 1, 0], [dst_w - 1, dst_h - 1], [0, dst_h - 1]],
@@ -702,7 +765,7 @@ def decode_qr(warped_bgr: np.ndarray) -> dict | None:
             pass
         for variant in variants:
             try:
-                data, points, _ = detector.detectAndDecode(variant)
+                data, _, _ = detector.detectAndDecode(variant)
             except cv2.error:
                 continue
             if data:
@@ -839,9 +902,10 @@ def _extract_open_key_map(answer_key: dict | None) -> dict[str, str]:
     out: dict[str, str] = {}
     for k, v in ak.items():
         ks, vs = str(k).strip(), str(v).strip()
-        if not (re.match(r"^\d+$", ks) and re.match(r"^[A-Fa-f]$", vs, re.IGNORECASE)):
-            if vs:
-                out[ks] = vs
+        if vs and not (
+            re.match(r"^\d+$", ks) and re.match(r"^[A-Fa-f]$", vs, re.IGNORECASE)
+        ):
+            out[ks] = vs
     return out
 
 
@@ -929,7 +993,7 @@ def cross_check_variant_scores(
                 "auto_switched_from": None,
                 "scores": scores,
             }
-        default_v = "1" if "1" in scores else sorted(scores, key=int)[0]
+        default_v = "1" if "1" in scores else min(scores, key=int)
         return {
             "selected_variant": default_v,
             "variant_source": "fallback",
@@ -945,7 +1009,7 @@ def cross_check_variant_scores(
         reverse=True,
     )
     best_v, best_stats = ranked[0]
-    runner_v, runner_stats = ranked[1]
+    _, runner_stats = ranked[1]
 
     norm_det = parse_variant_label(detected_variant)
     if norm_det is None or norm_det not in scores:
@@ -960,7 +1024,7 @@ def cross_check_variant_scores(
                 "auto_switched_from": None,
                 "scores": scores,
             }
-        default_v = "1" if "1" in scores else sorted(scores, key=int)[0]
+        default_v = "1" if "1" in scores else min(scores, key=int)
         return {
             "selected_variant": default_v,
             "variant_source": "fallback",
@@ -1365,7 +1429,7 @@ def crop_external_header_variant(
         scale = 1400.0 / float(crop.shape[1])
         crop = cv2.resize(
             crop,
-            (1400, max(1, int(round(crop.shape[0] * scale)))),
+            (1400, max(1, round(crop.shape[0] * scale))),
             interpolation=cv2.INTER_AREA,
         )
     crop = _enhance_header_for_ocr(crop)
@@ -1373,15 +1437,132 @@ def crop_external_header_variant(
     return buf.tobytes() if ok else None
 
 
+def detect_bubble_grid_bbox(
+    image_bgr: np.ndarray,
+) -> tuple[int, int, int, int, int] | None:
+    """Locate the closed-MCQ bubble grid on any external sheet layout.
+
+    Returns ``(x1, y1, x2, y2, split_x)`` in original pixel coords, where
+    ``split_x`` is the widest white vertical gap between bubble column groups
+    (a safe left/right split that never cuts a column). Returns ``None`` when no
+    convincing bubble grid (>= 24 row-aligned round marks) is found, so callers
+    can fall back to percentage crops.
+
+    Layout-independent: works for 4-column x 9-row BMB (45q), 2-column x 15-row
+    (30q) and 3-column generated sheets alike, because it measures the actual
+    bubble positions instead of assuming fixed page percentages.
+    """
+    if image_bgr is None or image_bgr.size == 0:
+        return None
+    h0, w0 = image_bgr.shape[:2]
+    if h0 < 200 or w0 < 150:
+        return None
+    scale = 1200.0 / float(max(h0, w0))
+    if scale < 1.0:
+        small = cv2.resize(
+            image_bgr, (max(1, int(w0 * scale)), max(1, int(h0 * scale))),
+            interpolation=cv2.INTER_AREA,
+        )
+    else:
+        small = image_bgr
+        scale = 1.0
+    gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+    norm = normalize_illumination(gray)
+    ink = (norm < 170).astype(np.uint8) * 255
+    sh, sw = ink.shape[:2]
+    img_area = float(sh * sw)
+    contours, _ = cv2.findContours(ink, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
+
+    cands: list[tuple[float, float, float]] = []
+    for cnt in contours:
+        area = float(cv2.contourArea(cnt))
+        if area < img_area * 0.00003 or area > img_area * 0.0015:
+            continue
+        peri = float(cv2.arcLength(cnt, True))
+        if peri <= 0:
+            continue
+        circularity = 4.0 * math.pi * area / (peri * peri)
+        if not (0.55 <= circularity <= 1.35):
+            continue
+        x, y, bw, bh = cv2.boundingRect(cnt)
+        if bh <= 0 or not (0.7 <= bw / float(bh) <= 1.4):
+            continue
+        cands.append((x + bw / 2.0, y + bh / 2.0, math.sqrt(area / math.pi)))
+    if len(cands) < 24:
+        return None
+    rmed = float(np.median([c[2] for c in cands]))
+    cands = [c for c in cands if 0.6 * rmed <= c[2] <= 1.6 * rmed]
+    if len(cands) < 24:
+        return None
+
+    # Keep only marks that sit in a horizontal row of >= 4 similar marks
+    # (bubble rows); isolated round handwriting digits are rejected.
+    kept: list[tuple[float, float, float]] = []
+    for cx, cy, r in cands:
+        neighbours = 0
+        for ox, oy, _ in cands:
+            if ox == cx and oy == cy:
+                continue
+            # Bubble pitch is ~2-6 radii; QR-module pitch (~1 radius) is rejected.
+            if abs(oy - cy) <= rmed * 0.9 and rmed * 2.0 <= abs(ox - cx) <= rmed * 6.0:
+                neighbours += 1
+                if neighbours >= 3:
+                    break
+        if neighbours >= 3:
+            kept.append((cx, cy, r))
+    if len(kept) < 24:
+        return None
+    row_ys = sorted({round(cy / (rmed * 1.5)) for _, cy, _ in kept})
+    if len(row_ys) < 4:
+        return None
+
+    xs = [c[0] for c in kept]
+    ys = [c[1] for c in kept]
+    pad = rmed * 1.8
+    x1 = max(0.0, min(xs) - pad)
+    y1 = max(0.0, min(ys) - pad)
+    x2 = min(float(sw), max(xs) + pad)
+    y2 = min(float(sh), max(ys) + pad)
+
+    # Cluster bubble x centres into columns; split at the widest inter-column gap.
+    col_centers: list[float] = []
+    for cx in sorted(xs):
+        if col_centers and cx - col_centers[-1] <= rmed * 2.0:
+            col_centers[-1] = (col_centers[-1] + cx) / 2.0
+        else:
+            col_centers.append(cx)
+    split = (x1 + x2) / 2.0
+    if len(col_centers) >= 2:
+        best_gap = -1.0
+        for i in range(len(col_centers) - 1):
+            gap = col_centers[i + 1] - col_centers[i]
+            mid = (col_centers[i] + col_centers[i + 1]) / 2.0
+            # prefer widest gap; tie-break towards the page centre
+            score = gap - abs(mid - (x1 + x2) / 2.0) * 0.01
+            if score > best_gap:
+                best_gap = score
+                split = mid
+    inv = 1.0 / scale
+    return (
+        int(x1 * inv), int(y1 * inv), int(x2 * inv), int(y2 * inv), int(split * inv),
+    )
+
+
 def crop_external_bmb_regions(
     image_bgr: np.ndarray, *, max_edge: int = 1800
 ) -> dict[str, bytes]:
-    """Split an external BMB/abiturient sheet into 3 focused high-res regions (4 crops):
+    """Split an external BMB/abiturient sheet into focused high-resolution regions.
 
-    1. ``"header"``    — top 0%..36% (Student Name + Variant across all BMB layouts)
-    2. ``"mcq_left"``  — middle 14%..66%, left half 0%..54% (closed MCQ bubbles)
-    3. ``"mcq_right"`` — middle 14%..66%, right half 46%..100% (closed MCQ bubbles)
-    4. ``"open"``      — lower 38%..97% (open-ended 36a–45b handwritten math answers)
+    When the bubble grid is detectable (any column/row layout), crops are derived
+    from the measured grid so no question row is ever cut off:
+
+    1. ``"header"``    — page top .. just above the bubble grid (Name + Variant)
+    2. ``"mcq_left"``  — bubble grid band, left of the widest column gap
+    3. ``"mcq_right"`` — bubble grid band, right of the widest column gap
+    4. ``"open"``      — just below the bubble grid .. page bottom (handwritten)
+
+    Falls back to the legacy percentage bands (header 0-36%, mcq 14-66% split
+    54%/46%, open 38-97%) only when no bubble grid is found.
     """
     if image_bgr is None or image_bgr.size == 0:
         return {}
@@ -1389,7 +1570,7 @@ def crop_external_bmb_regions(
     if h < 100 or w < 100:
         return {}
 
-    def _encode(crop: np.ndarray) -> bytes:
+    def _encode(crop: np.ndarray, min_edge: int = 0) -> bytes:
         if crop.size == 0:
             return b""
         ch, cw = crop.shape[:2]
@@ -1398,11 +1579,42 @@ def crop_external_bmb_regions(
             scale = float(max_edge) / float(m)
             crop = cv2.resize(
                 crop,
-                (max(1, int(round(cw * scale))), max(1, int(round(ch * scale)))),
+                (max(1, round(cw * scale)), max(1, round(ch * scale))),
                 interpolation=cv2.INTER_AREA,
+            )
+        elif min_edge and m < min_edge:
+            scale = min(2.0, float(min_edge) / float(m))
+            crop = cv2.resize(
+                crop,
+                (max(1, round(cw * scale)), max(1, round(ch * scale))),
+                interpolation=cv2.INTER_CUBIC,
             )
         ok, buf = cv2.imencode(".jpg", crop, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
         return buf.tobytes() if ok else b""
+
+    grid = detect_bubble_grid_bbox(image_bgr)
+    if grid is not None:
+        _, gy1, _, gy2, split_x = grid
+        vpad = max(6, int(h * 0.015))
+        header_bottom = max(int(h * 0.12), gy1 - int(h * 0.03))
+        mcq_top = max(0, gy1 - vpad)
+        mcq_bottom = min(h, gy2 + vpad)
+        overlap = max(8, int(w * 0.02))
+        left_x2 = min(w, split_x + overlap)
+        right_x1 = max(0, split_x - overlap)
+        open_top = min(h - 1, gy2 + max(4, int(h * 0.008)))
+        specs = {
+            "header": image_bgr[0 : max(1, header_bottom), 0:w],
+            "mcq_left": image_bgr[mcq_top:mcq_bottom, 0:left_x2],
+            "mcq_right": image_bgr[mcq_top:mcq_bottom, right_x1:w],
+            "open": image_bgr[open_top : max(open_top + 1, int(h * 0.98)), 0:w],
+        }
+        return {
+            "header": _encode(specs["header"]),
+            "mcq_left": _encode(specs["mcq_left"], min_edge=1400),
+            "mcq_right": _encode(specs["mcq_right"], min_edge=1400),
+            "open": _encode(specs["open"]),
+        }
 
     specs = {
         "header": image_bgr[0 : max(1, int(h * 0.36)), 0:w],
@@ -1679,7 +1891,7 @@ def _draw_external_summary_overlay(
     annotated: np.ndarray, per_question: dict, grading_result: dict
 ) -> np.ndarray:
     """Append a crisp non-overlapping dark summary footer panel below an external sheet."""
-    h, w = annotated.shape[:2]
+    _, w = annotated.shape[:2]
     items: list[tuple[str, tuple[int, int, int]]] = []
     for q, info in per_question.items():
         ans = info.get("student_answer")

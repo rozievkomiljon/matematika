@@ -1,0 +1,209 @@
+{
+  "routing": "auto",
+  "passes": "all",
+  "effort": null,
+  "rows": [
+    {
+      "sample": "dtm30_1",
+      "name_ok": true,
+      "name_read": "Yangiboyeva Dilorom",
+      "variant_ok": true,
+      "variant_read": null,
+      "mcq_correct": 30,
+      "mcq_total": 30,
+      "mcq_blank": [],
+      "mcq_wrong": [],
+      "open_correct": 0,
+      "open_total": 0,
+      "open_wrong": [],
+      "warp_ms": 643,
+      "ocr_ms": 38381,
+      "ocr_calls": [
+        {
+          "model": "particle-ai/particle-1:free",
+          "tier": "free",
+          "latency_ms": 2091
+        },
+        {
+          "model": "deepseek/deepseek-v4.1-flash-1214",
+          "tier": "paid_fallback",
+          "latency_ms": 2015
+        }
+      ]
+    },
+    {
+      "sample": "v1_2_rot90",
+      "name_ok": true,
+      "name_read": "Qodirova Malika",
+      "variant_ok": true,
+      "variant_read": "1",
+      "mcq_correct": 35,
+      "mcq_total": 35,
+      "mcq_blank": [],
+      "mcq_wrong": [],
+      "open_correct": 20,
+      "open_total": 20,
+      "open_wrong": [],
+      "warp_ms": 656,
+      "ocr_ms": 12197,
+      "ocr_calls": [
+        {
+          "model": "deepseek/deepseek-v4.1-flash-1214",
+          "tier": "paid_fallback",
+          "latency_ms": 1851
+        },
+        {
+          "model": "deepseek/deepseek-v4.1-flash-1214",
+          "tier": "paid_fallback",
+          "latency_ms": 2968
+        },
+        {
+          "model": "deepseek/deepseek-v4.1-flash-1214",
+          "tier": "paid_fallback",
+          "latency_ms": 3039
+        },
+        {
+          "model": "deepseek/deepseek-v4.1-flash-1214",
+          "tier": "paid_fallback",
+          "latency_ms": 4071
+        }
+      ]
+    },
+    {
+      "sample": "v1_1",
+      "name_ok": true,
+      "name_read": "Karimov Alisher",
+      "variant_ok": true,
+      "variant_read": "1",
+      "mcq_correct": 35,
+      "mcq_total": 35,
+      "mcq_blank": [],
+      "mcq_wrong": [],
+      "open_correct": 20,
+      "open_total": 20,
+      "open_wrong": [],
+      "warp_ms": 780,
+      "ocr_ms": 6618,
+      "ocr_calls": [
+        {
+          "model": "deepseek/deepseek-v4.1-flash-1214",
+          "tier": "paid_fallback",
+          "latency_ms": 1744
+        },
+        {
+          "model": "deepseek/deepseek-v4.1-flash-1214",
+          "tier": "paid_fallback",
+          "latency_ms": 2258
+        },
+        {
+          "model": "deepseek/deepseek-v4.1-flash-1214",
+          "tier": "paid_fallback",
+          "latency_ms": 2333
+        }
+      ]
+    },
+    {
+      "sample": "v1_2",
+      "name_ok": true,
+      "name_read": "Qodirova Malika",
+      "variant_ok": true,
+      "variant_read": "1",
+      "mcq_correct": 35,
+      "mcq_total": 35,
+      "mcq_blank": [],
+      "mcq_wrong": [],
+      "open_correct": 20,
+      "open_total": 20,
+      "open_wrong": [],
+      "warp_ms": 638,
+      "ocr_ms": 17321,
+      "ocr_calls": [
+        {
+          "model": "deepseek/deepseek-v4.1-flash-1214",
+          "tier": "paid_fallback",
+          "latency_ms": 1534
+        },
+        {
+          "model": "deepseek/deepseek-v4.1-flash-1214",
+          "tier": "paid_fallback",
+          "latency_ms": 7833
+        },
+        {
+          "model": "deepseek/deepseek-v4.1-flash-1214",
+          "tier": "paid_fallback",
+          "latency_ms": 2924
+        }
+      ]
+    },
+    {
+      "sample": "v2_1",
+      "name_ok": true,
+      "name_read": "Valiyev Bobur",
+      "variant_ok": true,
+      "variant_read": "2",
+      "mcq_correct": 35,
+      "mcq_total": 35,
+      "mcq_blank": [],
+      "mcq_wrong": [],
+      "open_correct": 20,
+      "open_total": 20,
+      "open_wrong": [],
+      "warp_ms": 623,
+      "ocr_ms": 9868,
+      "ocr_calls": [
+        {
+          "model": "deepseek/deepseek-v4.1-flash-1214",
+          "tier": "paid_fallback",
+          "latency_ms": 1874
+        },
+        {
+          "model": "deepseek/deepseek-v4.1-flash-1214",
+          "tier": "paid_fallback",
+          "latency_ms": 2924
+        },
+        {
+          "model": "deepseek/deepseek-v4.1-flash-1214",
+          "tier": "paid_fallback",
+          "latency_ms": 2276
+        }
+      ]
+    },
+    {
+      "sample": "v2_2",
+      "name_ok": true,
+      "name_read": "Rustamova Aziza",
+      "variant_ok": true,
+      "variant_read": "2",
+      "mcq_correct": 35,
+      "mcq_total": 35,
+      "mcq_blank": [],
+      "mcq_wrong": [],
+      "open_correct": 20,
+      "open_total": 20,
+      "open_wrong": [],
+      "warp_ms": 524,
+      "ocr_ms": 7750,
+      "ocr_calls": [
+        {
+          "model": "deepseek/deepseek-v4.1-flash-1214",
+          "tier": "paid_fallback",
+          "latency_ms": 1946
+        },
+        {
+          "model": "deepseek/deepseek-v4.1-flash-1214",
+          "tier": "paid_fallback",
+          "latency_ms": 2013
+        },
+        {
+          "model": "deepseek/deepseek-v4.1-flash-1214",
+          "tier": "paid_fallback",
+          "latency_ms": 3624
+        }
+      ]
+    }
+  ],
+  "avg_mcq_pct": 100.0,
+  "avg_open_pct": 100.0,
+  "name_ok": 6,
+  "variant_ok": 6
+}

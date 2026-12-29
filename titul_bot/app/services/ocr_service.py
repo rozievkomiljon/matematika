@@ -15,6 +15,7 @@ import base64
 import contextvars
 import json
 import logging
+import math
 import re
 import time
 from collections.abc import Callable, Coroutine
@@ -498,6 +499,9 @@ _VALID_MCQ_LETTERS: frozenset[str] = frozenset({"A", "B", "C", "D", "E", "F"})
 _ocr_validator_ctx: contextvars.ContextVar[Callable[[dict], bool] | None] = (
     contextvars.ContextVar("_ocr_validator_ctx", default=None)
 )
+_ocr_reasoning_effort_ctx: contextvars.ContextVar[str | None] = (
+    contextvars.ContextVar("_ocr_reasoning_effort_ctx", default=None)
+)
 
 
 @contextmanager
@@ -509,6 +513,25 @@ def _ocr_validator_scope(validator: Callable[[dict], bool] | None):
         yield
     finally:
         _ocr_validator_ctx.reset(token)
+
+
+@contextmanager
+def _ocr_reasoning_effort_scope(effort: str | None):
+    """Override the ``reasoning.effort`` sent when reasoning is disabled-by-default.
+
+    ``None`` keeps the historical ``{"effort": "none"}``; ``"low"`` enables light
+    reasoning for passes (open handwriting / dense MCQ) where it measurably helps.
+    """
+    token = _ocr_reasoning_effort_ctx.set(effort)
+    try:
+        yield
+    finally:
+        _ocr_reasoning_effort_ctx.reset(token)
+
+
+def _reasoning_payload() -> dict:
+    effort = _ocr_reasoning_effort_ctx.get() or "none"
+    return {"effort": effort}
 
 
 async def _post_chat_with_compat(
@@ -577,25 +600,71 @@ def _is_valid_header_variant_result(payload: dict) -> bool:
     return parse_variant_label(raw) is not None
 
 
-def _make_closed_validator(expected_keys: list[str]) -> Callable[[dict], bool]:
-    """Build strict validator requiring meaningful MCQ letter extractions."""
+def _make_closed_validator(
+    expected_keys: list[str], options: dict[str, str] | None = None
+) -> Callable[[dict], bool]:
+    """Build strict validator requiring near-complete, in-range MCQ extraction.
+
+    A weak free model that silently drops whole rows (or shifts them) must NOT
+    pass: we require >= 85% coverage of the expected questions with valid letters
+    and no out-of-range option letters (E/F on an A-D question). Partial output
+    fails validation so the router escalates to the stronger paid model.
+    """
     if not expected_keys:
         return lambda payload: isinstance(payload, dict)
 
-    min_valid = 1 if len(expected_keys) < 10 else max(3, int(len(expected_keys) * 0.25))
+    min_valid = 1 if len(expected_keys) < 10 else max(3, math.ceil(len(expected_keys) * 0.85))
+    opts = options or {}
 
     def _validate(payload: dict) -> bool:
         if not isinstance(payload, dict):
             return False
         norm = _normalize_closed_answers(payload, expected_keys)
-        valid_count = sum(
-            1
-            for entry in norm.values()
-            if (entry.get("selected") or "").strip().upper() in _VALID_MCQ_LETTERS
-        )
+        valid_count = 0
+        for q, entry in norm.items():
+            sel = (entry.get("selected") or "").strip().upper()
+            if sel not in _VALID_MCQ_LETTERS:
+                continue
+            allowed = opts.get(q, "A-F")
+            if allowed == "A-D" and sel in ("E", "F"):
+                return False
+            valid_count += 1
         return valid_count >= min_valid
 
     return _validate
+
+
+def _closed_suspicion(
+    closed_answers: dict[str, dict], closed_map: dict[str, str]
+) -> list[str]:
+    """Return question ids whose MCQ extraction is blank / out-of-range / anomalous.
+
+    Used to decide whether a (free or paid) MCQ pass deserves a stronger retry
+    instead of being silently graded with missing rows.
+    """
+    suspicious: list[str] = []
+    letters: list[str] = []
+    for q in closed_map:
+        entry = closed_answers.get(q) or {}
+        sel = (entry.get("selected") or "").strip().upper()
+        letters.append(sel)
+        if not sel:
+            suspicious.append(q)
+            continue
+        allowed = closed_map.get(q, "A-F")
+        if allowed == "A-D" and sel in ("E", "F"):
+            suspicious.append(q)
+    # Long identical-letter runs indicate a shifted / hallucinated column read.
+    run = 1
+    for i in range(1, len(letters)):
+        if letters[i] and letters[i] == letters[i - 1]:
+            run += 1
+            if run >= 8:
+                suspicious.extend(closed_map.keys())
+                break
+        else:
+            run = 1
+    return sorted(set(suspicious), key=lambda s: (len(s), s))
 
 
 def _make_open_validator(open_labels: list[str]) -> Callable[[dict], bool]:
@@ -616,7 +685,7 @@ def _make_full_sheet_validator(
     closed_map: dict[str, str], open_labels: list[str]
 ) -> Callable[[dict], bool]:
     """Build strict validator for single-call full-sheet OCR."""
-    closed_ok_fn = _make_closed_validator(list(closed_map.keys()))
+    closed_ok_fn = _make_closed_validator(list(closed_map.keys()), closed_map)
     open_ok_fn = _make_open_validator(open_labels)
 
     def _validate(payload: dict) -> bool:
@@ -936,13 +1005,45 @@ class OpenAICompatibleVisionOCR:
                 "Return ONLY compact flat JSON mapping each question number to its letter: "
                 f'{{"1":"A","2":"B",...,"{last_q}":"{last_opt}"}}.'
             )
-            with _ocr_validator_scope(_make_closed_validator(closed_keys)):
+            with _ocr_validator_scope(_make_closed_validator(closed_keys, closed_map)):
                 mcq_res = await self._vision_json_multi(
                     images_b64=[left_b64, right_b64],
                     prompt=mcq_prompt,
                     fallback={},
                     max_tokens=4096,
                 )
+
+            # Accuracy-first escalation: if the served model left whole rows
+            # blank / out-of-range (weak free model or a bad crop), retry the MCQ
+            # band once on the strong paid model with light reasoning before
+            # silently grading missing rows.
+            preliminary = _normalize_closed_answers(mcq_res, closed_map)
+            suspicious = _closed_suspicion(preliminary, closed_map)
+            if len(suspicious) >= max(3, int(len(closed_map) * 0.2)):
+                logger.warning(
+                    "MCQ pass suspicious on %d/%d questions; escalating to paid model",
+                    len(suspicious),
+                    len(closed_map),
+                )
+                try:
+                    with _ocr_reasoning_effort_scope("low"):
+                        retry_res = await self._post_vision_multi(
+                            base_url=self.api_base_url,
+                            api_key=self.api_key,
+                            model=self.paid_fallback_model,
+                            images_b64=[left_b64, right_b64],
+                            prompt=mcq_prompt,
+                            fallback={},
+                            max_tokens=4096,
+                            timeout=float(settings.OCR_TIMEOUT_SECONDS),
+                            disable_reasoning=True,
+                            strict_json=True,
+                        )
+                    retry_norm = _normalize_closed_answers(retry_res, closed_map)
+                    if len(_closed_suspicion(retry_norm, closed_map)) < len(suspicious):
+                        mcq_res = retry_res
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("MCQ paid escalation retry failed: %s", exc)
 
         # --- Pass 3: Open-ended crop (SKIP completely when exam has no open Qs) ---
         open_res: dict[str, Any] = {}
@@ -1345,7 +1446,7 @@ class OpenAICompatibleVisionOCR:
             "max_tokens": max_tokens,
         }
         if disable_reasoning:
-            payload["reasoning"] = {"effort": "none"}
+            payload["reasoning"] = _reasoning_payload()
 
         req_timeout = (
             float(timeout) if timeout is not None else float(settings.OCR_TIMEOUT_SECONDS)
@@ -1659,7 +1760,7 @@ class OpenAICompatibleVisionOCR:
             "max_tokens": max_tokens,
         }
         if disable_reasoning:
-            payload["reasoning"] = {"effort": "none"}
+            payload["reasoning"] = _reasoning_payload()
 
         req_timeout = (
             float(timeout) if timeout is not None else float(settings.OCR_TIMEOUT_SECONDS)

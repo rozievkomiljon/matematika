@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
-import os
 import urllib.parse
 from pathlib import Path
 from types import SimpleNamespace
@@ -42,7 +41,7 @@ from app.db.repository import (
     grant_allowed_user,
     list_groups,
 )
-from app.db.session import Base, init_db
+from app.db.session import Base
 from app.services.export_service import export_exam_excel
 from app.services.math_grader import grade_submission
 from app.services.ocr_service import OpenAICompatibleVisionOCR
@@ -57,7 +56,6 @@ from app.services.omr_engine import (
 from app.services.pdf_service import render_pdf_page_bgr
 from app.services.rasch_service import compute_rasch_1pl
 from app.services.sheet_generator import generate_exam_sheet, render_synthetic_sheet
-
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -205,7 +203,7 @@ async def test_teacher_isolation_groups_exams_exports_and_submissions(isolated_d
 async def test_api_webapp_initdata_hmac_and_teacher_isolation(isolated_db, monkeypatch):
     async with isolated_db() as session:
         t1 = await create_teacher(session, telegram_id=720001, full_name="API Ustoz 1")
-        t2 = await create_teacher(session, telegram_id=720002, full_name="API Ustoz 2")
+        _t2 = await create_teacher(session, telegram_id=720002, full_name="API Ustoz 2")
         await grant_allowed_user(session, telegram_user_id=720001, role="teacher")
         await grant_allowed_user(session, telegram_user_id=720002, role="teacher")
         e1 = await create_exam(
@@ -338,7 +336,14 @@ def test_real_sample_desk_photos_crop_cleanly():
         regions = crop_external_bmb_regions(warped)
         assert set(regions.keys()) == {"header", "mcq_left", "mcq_right", "open"}
         hdr = cv2.imdecode(np.frombuffer(regions["header"], np.uint8), cv2.IMREAD_COLOR)
-        assert hdr is not None and hdr.shape[0] >= int(warped.shape[0] * 0.30)
+        # Adaptive header ends just above the measured bubble grid (name + variant
+        # retained) instead of the legacy fixed 36% band.
+        from app.services.omr_engine import detect_bubble_grid_bbox
+
+        grid = detect_bubble_grid_bbox(warped)
+        assert hdr is not None and hdr.shape[0] >= int(warped.shape[0] * 0.12)
+        if grid is not None:
+            assert hdr.shape[0] <= grid[1]
 
 
 # ---------------------------------------------------------------------------
